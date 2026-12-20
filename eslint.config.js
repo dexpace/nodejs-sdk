@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import {createRequire} from 'node:module';
+import {defineConfig} from 'eslint/config';
 import tseslint from 'typescript-eslint';
 import gts from 'gts';
 import globals from 'globals';
@@ -16,7 +17,11 @@ import eslintComments from '@eslint-community/eslint-plugin-eslint-comments';
 const require = createRequire(import.meta.url);
 const gtsPrettierOptions = require('gts/.prettierrc.json');
 
-export default tseslint.config(
+// `defineConfig`, not `tseslint.config`: typescript-eslint deprecated its helper once ESLint core
+// shipped one that handles `extends` itself. The two differ only for an extended config that carries
+// its own `files` -- core intersects it with the extending block's, tseslint.config replaced it --
+// and for the `.ts`/`.tsx` block below that changes nothing: `eslint --print-config` is identical.
+export default defineConfig(
   {ignores: ['**/dist/**', '**/build/**']},
   ...gts,
   {
