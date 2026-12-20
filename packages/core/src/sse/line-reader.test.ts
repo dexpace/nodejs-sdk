@@ -131,9 +131,9 @@ test('no line cap applies by default (SSE-19)', async () => {
   ]);
 });
 
-test('an explicit cap rejects an oversized line (SSE-19)', () => {
+test('an explicit cap rejects an oversized line (SSE-19)', async () => {
   const reader = new SseLineReader(sourceOf(['x'.repeat(50)]), 10);
-  expect(reader.nextLine()).rejects.toBeInstanceOf(SseLineTooLongError);
+  await expect(reader.nextLine()).rejects.toBeInstanceOf(SseLineTooLongError);
 });
 
 test('the end sentinel is stable — repeated pulls past EOF keep reporting the end', async () => {

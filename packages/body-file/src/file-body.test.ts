@@ -113,13 +113,13 @@ describe('fileBody (HTTP-40, BODY-11)', () => {
     expect(second).toEqual(first);
   });
 
-  test('writeTo propagates error from stream read or write', () => {
+  test('writeTo propagates error from stream read or write', async () => {
     const body = fileBody(filePath);
     const sink = new WritableStream<Uint8Array>({
       write: () => {
         throw new Error('sink write error');
       },
     });
-    expect(body.writeTo(sink)).rejects.toThrow('sink write error');
+    await expect(body.writeTo(sink)).rejects.toThrow('sink write error');
   });
 });

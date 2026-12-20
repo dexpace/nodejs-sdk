@@ -79,7 +79,7 @@ describe('withResponseLogging regimes (BODY-22..24)', () => {
   test('exceeds-cap: a second read() throws (BODY-24)', async () => {
     const logged = withResponseLogging(readableOf([1, 2, 3, 4]), 1);
     await logged.read();
-    expect(logged.read()).rejects.toThrow();
+    await expect(logged.read()).rejects.toThrow();
   });
 });
 
@@ -123,7 +123,7 @@ describe('withResponseLogging lifecycle (BODY-27, 28)', () => {
 });
 
 describe('withResponseLogging error caching (BODY-26)', () => {
-  test('a drain failure is cached: read() re-throws it, snapshot keeps the partial bytes (BODY-26)', () => {
+  test('a drain failure is cached: read() re-throws it, snapshot keeps the partial bytes (BODY-26)', async () => {
     const boom = new Error('upstream reset');
     const failing = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -135,8 +135,8 @@ describe('withResponseLogging error caching (BODY-26)', () => {
     });
     const logged = withResponseLogging(failing, 100);
 
-    expect(logged.read()).rejects.toBe(boom);
-    expect(logged.read()).rejects.toBe(boom); // same cached error, upstream never re-read
+    await expect(logged.read()).rejects.toBe(boom);
+    await expect(logged.read()).rejects.toBe(boom); // same cached error, upstream never re-read
     expect([...logged.snapshot()]).toEqual([1, 2]); // partial capture retained, snapshot does not throw
     expect(logged.error()).toBe(boom);
   });
@@ -230,7 +230,7 @@ describe('close failures (BODY-28)', () => {
       Promise.reject(new Error('CONNECTION STUCK'));
     const logged = withResponseLogging(stream, 1);
     await logged.read(); // exceeds-cap regime leaves the delegate live, so close() really cancels
-    expect(logged.close()).rejects.toThrow('CONNECTION STUCK');
+    await expect(logged.close()).rejects.toThrow('CONNECTION STUCK');
   });
 });
 
@@ -245,18 +245,18 @@ describe('delegate stream contract (BODY-25)', () => {
     });
   }
 
-  test('a zero-length chunk is raised, never tolerated as a no-op', () => {
+  test('a zero-length chunk is raised, never tolerated as a no-op', async () => {
     // Matches RetentionWindow under IO-17's identical rule: a response body reaches both this tee and
     // BufferedSource, so the two layers must not disagree about the same upstream.
     const logged = withResponseLogging(emptyThenData(), 100);
-    expect(logged.read()).rejects.toThrow(SourceContractViolationError);
+    await expect(logged.read()).rejects.toThrow(SourceContractViolationError);
   });
 
-  test('the violation is cached like any other drain failure (BODY-26)', () => {
+  test('the violation is cached like any other drain failure (BODY-26)', async () => {
     const logged = withResponseLogging(emptyThenData(), 100);
-    expect(logged.read()).rejects.toThrow(SourceContractViolationError);
+    await expect(logged.read()).rejects.toThrow(SourceContractViolationError);
     expect(logged.error()).toBeInstanceOf(SourceContractViolationError);
-    expect(logged.read()).rejects.toThrow(SourceContractViolationError);
+    await expect(logged.read()).rejects.toThrow(SourceContractViolationError);
   });
 });
 
@@ -392,6 +392,6 @@ describe('snapshot is a drain trigger (BODY-22)', () => {
     const logged = withResponseLogging(stream, 100);
     expect([...logged.snapshot()]).toEqual([]);
     await new Promise(resolve => setTimeout(resolve, 0));
-    expect(logged.read()).rejects.toThrow('UPSTREAM GONE');
+    await expect(logged.read()).rejects.toThrow('UPSTREAM GONE');
   });
 });

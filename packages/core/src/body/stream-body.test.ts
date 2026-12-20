@@ -81,7 +81,9 @@ describe('caller stream ownership (BODY-8)', () => {
       },
     });
 
-    expect(streamBody(source).writeTo(failing)).rejects.toThrow('SOCKET GONE');
+    await expect(streamBody(source).writeTo(failing)).rejects.toThrow(
+      'SOCKET GONE',
+    );
     await Promise.resolve();
     expect(cancelReason).toBe(NOT_CANCELLED);
   });
@@ -103,9 +105,9 @@ describe('caller stream ownership (BODY-8)', () => {
       },
     });
 
-    expect(streamBody(source, undefined, 3).writeTo(failing)).rejects.toThrow(
-      'SOCKET GONE',
-    );
+    await expect(
+      streamBody(source, undefined, 3).writeTo(failing),
+    ).rejects.toThrow('SOCKET GONE');
     await Promise.resolve();
     expect(cancelReason).toBe(NOT_CANCELLED);
   });
@@ -135,16 +137,16 @@ describe('StreamBody properties and writeTo (BODY-1, BODY-9)', () => {
   test('a second write throws ConsumedBodyError (BODY-3)', async () => {
     const body = streamBody(readableOf([1]));
     await body.writeTo(collectingSink().sink);
-    expect(body.writeTo(collectingSink().sink)).rejects.toThrow(
+    await expect(body.writeTo(collectingSink().sink)).rejects.toThrow(
       ConsumedBodyError,
     );
   });
 });
 
 describe('StreamBody declared length verification (HTTP-39, BODY-10, IO-3)', () => {
-  test('a declared length the stream cannot satisfy raises EndOfStreamError (HTTP-39/BODY-10)', () => {
+  test('a declared length the stream cannot satisfy raises EndOfStreamError (HTTP-39/BODY-10)', async () => {
     const body = streamBody(readableOf([1, 2]), undefined, 5);
-    expect(body.writeTo(collectingSink().sink)).rejects.toThrow(
+    await expect(body.writeTo(collectingSink().sink)).rejects.toThrow(
       EndOfStreamError,
     );
   });
@@ -203,9 +205,9 @@ function probeSink(): {state: SinkState; sink: WritableStream<Uint8Array>} {
 }
 
 describe('a mis-framed body never reaches the wire (HTTP-39/BODY-10)', () => {
-  test('an overrunning chunk is refused before any of it is written', () => {
+  test('an overrunning chunk is refused before any of it is written', async () => {
     const {state, sink} = probeSink();
-    expect(
+    await expect(
       streamBody(readableOf([1, 2, 3, 4, 5, 6, 7, 8]), undefined, 3).writeTo(
         sink,
       ),
@@ -216,17 +218,17 @@ describe('a mis-framed body never reaches the wire (HTTP-39/BODY-10)', () => {
     expect(state.aborted).toBe(true);
   });
 
-  test('bytes written before the overrun stay written, the straddling chunk does not', () => {
+  test('bytes written before the overrun stay written, the straddling chunk does not', async () => {
     const {state, sink} = probeSink();
-    expect(
+    await expect(
       streamBody(readableOf([1, 2], [3, 4]), undefined, 3).writeTo(sink),
     ).rejects.toThrow(EndOfStreamError);
     expect(state.written).toEqual([1, 2]);
   });
 
-  test('a short stream aborts the sink rather than closing it cleanly', () => {
+  test('a short stream aborts the sink rather than closing it cleanly', async () => {
     const {state, sink} = probeSink();
-    expect(
+    await expect(
       streamBody(readableOf([1]), undefined, 5).writeTo(sink),
     ).rejects.toThrow(EndOfStreamError);
     expect(state.aborted).toBe(true);
@@ -328,13 +330,13 @@ describe('StreamBody media type and failure propagation', () => {
     ).toThrow(MediaTypeParseError);
   });
 
-  test('surfaces the sink failure, not a close TypeError (RECOV-12)', () => {
+  test('surfaces the sink failure, not a close TypeError (RECOV-12)', async () => {
     const sink = new WritableStream<Uint8Array>({
       write: () => {
         throw new Error('SOCKET GONE');
       },
     });
-    expect(
+    await expect(
       streamBody(readableOf([1, 2]), undefined, 2).writeTo(sink),
     ).rejects.toThrow('SOCKET GONE');
   });

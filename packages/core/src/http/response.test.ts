@@ -167,7 +167,7 @@ describe('bytes/text (BODY-16, HTTP-42)', () => {
   test('bytes() closes the response even though the read succeeded', async () => {
     const response = baseResponse(readableOf('x'));
     await response.bytes();
-    expect(response.close()).resolves.toBeUndefined(); // idempotent, already closed
+    await expect(response.close()).resolves.toBeUndefined(); // idempotent, already closed
   });
 });
 
@@ -200,7 +200,7 @@ describe('close (HTTP-41/BODY-15, HTTP-43)', () => {
     expect(cancels).toBe(1);
   });
 
-  test('a failed release is not remembered as a successful close', () => {
+  test('a failed release is not remembered as a successful close', async () => {
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(Uint8Array.from([1]));
@@ -212,8 +212,8 @@ describe('close (HTTP-41/BODY-15, HTTP-43)', () => {
     const response = baseResponse(stream);
     // Every caller sees the failure -- marking the response closed before awaiting would report a
     // connection that was never released as released.
-    expect(response.close()).rejects.toThrow('CONNECTION STUCK');
-    expect(response.close()).rejects.toThrow('CONNECTION STUCK');
+    await expect(response.close()).rejects.toThrow('CONNECTION STUCK');
+    await expect(response.close()).rejects.toThrow('CONNECTION STUCK');
   });
 
   test('releases the connection even when the body was never read', async () => {

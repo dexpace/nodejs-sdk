@@ -100,11 +100,11 @@ test('a close observed between pulls ends iteration cleanly (SSE-27, SSE-31)', a
   expect(closes()).toBe(1);
 });
 
-test('an explicit close whose release fails propagates (SSE-30)', () => {
+test('an explicit close whose release fails propagates (SSE-30)', async () => {
   const {stream} = streamOver('data: a\n\n', () =>
     Promise.reject(new IoError('close failed')),
   );
-  expect(stream.close()).rejects.toBeInstanceOf(IoError);
+  await expect(stream.close()).rejects.toBeInstanceOf(IoError);
 });
 
 test('a release failure on the clean-terminal path is swallowed, not thrown (SSE-30)', async () => {
@@ -394,7 +394,7 @@ test('close during a pending read surfaces as an IoError, releasing exactly once
   const pending = iterator.next();
   await stream.close();
 
-  expect(pending).rejects.toBeInstanceOf(IoError);
+  await expect(pending).rejects.toBeInstanceOf(IoError);
   expect(closeCount).toBe(1);
   expect(controllerRef).toBeDefined();
 });
@@ -495,7 +495,7 @@ test('close() awaits in-flight quiet release and propagates any release error (S
   const testError = new Error('teardown failed');
   finishRelease(testError);
 
-  expect(closePromise).rejects.toThrow(testError);
+  await expect(closePromise).rejects.toThrow(testError);
   await pendingNext;
   expect(releaseFinished).toBe(true);
 });
