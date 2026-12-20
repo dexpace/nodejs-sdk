@@ -468,8 +468,8 @@ describe('undiciTransport outbound header degradation (TRANSPORT-11/12)', () => 
       }
     }
     // `Keep-Alive` mixed-cased on purpose: undici lower-cases the value before comparing
-    // (`lib/core/request.js:401`), so this transport must too or it would drop a header undici
-    // would have carried.
+    // (`lib/core/request.js:467` in 6.29.2), so this transport must too or it would drop a header
+    // undici would have carried.
     expect(carried).toEqual(['close', 'Keep-Alive']);
     expect(dropped).toEqual(['upgrade']);
   });

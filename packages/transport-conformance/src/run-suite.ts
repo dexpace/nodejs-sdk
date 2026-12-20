@@ -678,8 +678,8 @@ function registerNativeRejectionRows(ctx: SuiteContext): void {
     test('a Connection value the native client cannot carry is dropped on both transports', async () => {
       // `Connection` is the one name whose drop set legitimately differs (TRANSPORT-11's own note,
       // and `registerDropSetRows` below), so this row asserts the intersection: `upgrade` is neither
-      // `close` nor `keep-alive`, undici rejects it outright (`request.js:400-404`), and the WHATWG
-      // layer forbids the name entirely. Both must drop it, whichever reason applies.
+      // `close` nor `keep-alive`, undici rejects it outright (`request.js:466-470` in 6.29.2), and
+      // the WHATWG layer forbids the name entirely. Both must drop it, whichever reason applies.
       //
       // Asserted through the log rather than the echo for the same reason `registerDropSetRows`
       // does: both clients set a `Connection` header of their own, so the wire cannot tell a
