@@ -122,8 +122,8 @@ test('exactly one exchange occurs per page consumed (PAGE-6)', async () => {
     initialRequest: initialRequest(),
     strategy: threePageStrategy(),
   });
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
+    /* drain */
   }
   expect(transport.sendCount).toBe(3);
 });
@@ -167,8 +167,8 @@ test('the cap stops a non-advancing server at exactly N exchanges (PAGE-9)', asy
     strategy: neverEndingStrategy(),
     maxPages: 4,
   });
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
+    /* drain */
   }
   expect(transport.sendCount).toBe(4);
 });
@@ -196,8 +196,7 @@ test('the default cap is effectively unbounded (PAGE-10)', async () => {
     strategy: neverEndingStrategy(),
   });
   let count = 0;
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
     count += 1;
     if (count === 400) break;
   }
@@ -218,8 +217,8 @@ test('per-call options reach every page exchange, not just the first (PAGE-36)',
     strategy: threePageStrategy(),
     options,
   });
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
+    /* drain */
   }
   expect(transport.sentOptions).toHaveLength(3);
   expect(transport.sentOptions.every(o => o === options)).toBe(true);

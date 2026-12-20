@@ -30,8 +30,8 @@ test.each([
   [
     'clean end of stream',
     async (stream: SseStream) => {
-      for await (const event of stream) {
-        void event;
+      for await (const _event of stream) {
+        /* drain */
       }
     },
   ],
@@ -44,8 +44,7 @@ test.each([
   [
     'partial consume then explicit close',
     async (stream: SseStream) => {
-      for await (const event of stream) {
-        void event;
+      for await (const _event of stream) {
         break;
       }
       await stream.close();
@@ -54,8 +53,7 @@ test.each([
   [
     'early break alone',
     async (stream: SseStream) => {
-      for await (const event of stream) {
-        void event;
+      for await (const _event of stream) {
         break;
       }
     },
@@ -64,8 +62,7 @@ test.each([
     'consumer throws mid-iteration',
     async (stream: SseStream) => {
       try {
-        for await (const event of stream) {
-          void event;
+        for await (const _event of stream) {
           throw new Error('consumer blew up');
         }
       } catch {
@@ -76,10 +73,10 @@ test.each([
   [
     'typed mapper returns Done',
     async (stream: SseStream) => {
-      for await (const value of typedSseStream(stream, (_n, d) =>
+      for await (const _value of typedSseStream(stream, (_n, d) =>
         d === 'STOP' ? MAPPER_DONE : mapperValue(d),
       )) {
-        void value;
+        /* drain */
       }
     },
   ],

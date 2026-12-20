@@ -108,4 +108,20 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    // A test that drives an iterator for its side effects -- a paginator drained to exhaustion, an
+    // SSE stream broken out of after one event -- binds a value it never reads. `void page;` was the
+    // marker that kept `no-unused-vars` quiet until typescript-eslint 8.71, whose
+    // `no-meaningless-void-operator` now reports `void` on any non-call expression. A leading
+    // underscore is the marker instead, for variables only (parameters keep the stock `after-used`
+    // rule), and only in tests: production code has no such binding to excuse.
+    // `reportUsedIgnorePattern` keeps the prefix honest, so an `_x` that is read fails lint.
+    files: ['**/*.test.ts'],
+    rules: {
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {varsIgnorePattern: '^_', reportUsedIgnorePattern: true},
+      ],
+    },
+  },
 );
