@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import {createRequire} from 'node:module';
+import {defineConfig} from 'eslint/config';
 import tseslint from 'typescript-eslint';
 import gts from 'gts';
 import globals from 'globals';
@@ -16,7 +17,11 @@ import eslintComments from '@eslint-community/eslint-plugin-eslint-comments';
 const require = createRequire(import.meta.url);
 const gtsPrettierOptions = require('gts/.prettierrc.json');
 
-export default tseslint.config(
+// `defineConfig`, not `tseslint.config`: typescript-eslint deprecated its helper once ESLint core
+// shipped one that handles `extends` itself. The two differ only for an extended config that carries
+// its own `files` -- core intersects it with the extending block's, tseslint.config replaced it --
+// and for the `.ts`/`.tsx` block below that changes nothing: `eslint --print-config` is identical.
+export default defineConfig(
   {ignores: ['**/dist/**', '**/build/**']},
   ...gts,
   {
@@ -105,6 +110,22 @@ export default tseslint.config(
           name: 'document',
           message: 'Browser-only global; @dexpace/core is runtime-agnostic.',
         },
+      ],
+    },
+  },
+  {
+    // A test that drives an iterator for its side effects -- a paginator drained to exhaustion, an
+    // SSE stream broken out of after one event -- binds a value it never reads. `void page;` was the
+    // marker that kept `no-unused-vars` quiet until typescript-eslint 8.71, whose
+    // `no-meaningless-void-operator` now reports `void` on any non-call expression. A leading
+    // underscore is the marker instead, for variables only (parameters keep the stock `after-used`
+    // rule), and only in tests: production code has no such binding to excuse.
+    // `reportUsedIgnorePattern` keeps the prefix honest, so an `_x` that is read fails lint.
+    files: ['**/*.test.ts'],
+    rules: {
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {varsIgnorePattern: '^_', reportUsedIgnorePattern: true},
       ],
     },
   },

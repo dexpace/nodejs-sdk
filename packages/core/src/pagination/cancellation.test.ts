@@ -51,8 +51,8 @@ test('the signal is threaded into every page exchange (PAGE-25)', async () => {
     maxPages: 3,
     signal: controller.signal,
   });
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
+    /* drain */
   }
   expect(transport.sentSignals).toHaveLength(3);
   expect(transport.sentSignals.every(s => s === controller.signal)).toBe(true);
@@ -69,8 +69,7 @@ test('aborting mid-walk stops the walk at the next page boundary (PAGE-25, PAGE-
   });
 
   let delivered = 0;
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
     delivered += 1;
     if (delivered === 2) controller.abort();
   }
@@ -129,8 +128,7 @@ test('thousands of immediately-resolved pages complete without stack growth (PAG
   });
 
   let count = 0;
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
     count += 1;
   }
 

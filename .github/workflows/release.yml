@@ -80,6 +80,16 @@ jobs:
       - name: Build
         run: bun run build
 
+      # `node_modules/.bin/changeset` is a `#!/usr/bin/env node` script, so the step below runs on
+      # whatever Node the runner image ships unless one is installed here. @changesets/cli 3.x
+      # declares `^22.11 || ^24 || >=26` and does not load on 20.x at all (`styleText` is missing
+      # from `node:util` on 20.3.0, `enableCompileCache` on 20.19.0), so the version-or-publish step
+      # would otherwise depend on the image's default. `lts/*` resolves at run time, as in ci.yml's
+      # node-conformance matrix, and every LTS line from 22.11 on satisfies the range.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
       - name: Version pull request, or publish
         uses: changesets/action@v1
         with:

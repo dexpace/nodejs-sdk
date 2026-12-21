@@ -90,7 +90,7 @@ describe('withRequestLogging mirroring and caps (BODY-17..20)', () => {
     expect(logged.snapshot().length).toBe(0);
   });
 
-  test('a partial write failure still leaves the bytes mirrored up to that point (BODY-20)', () => {
+  test('a partial write failure still leaves the bytes mirrored up to that point (BODY-20)', async () => {
     const failing = new WritableStream<Uint8Array>({
       write: (_chunk, controller) => {
         controller.error(new Error('boom'));
@@ -100,7 +100,7 @@ describe('withRequestLogging mirroring and caps (BODY-17..20)', () => {
       byteArrayBody(Uint8Array.from([1, 2, 3])),
       10,
     );
-    expect(logged.writeTo(failing)).rejects.toThrow();
+    await expect(logged.writeTo(failing)).rejects.toThrow();
     expect(logged.snapshot().length).toBeGreaterThan(0);
   });
 });

@@ -53,15 +53,15 @@ describe('TypedResponse', () => {
     expect(calls).toBe(1);
   });
 
-  test('memoizes a thrown failure -- every later call re-throws the same error, parse never re-runs', () => {
+  test('memoizes a thrown failure -- every later call re-throws the same error, parse never re-runs', async () => {
     let calls = 0;
     const failure = new Error('parse failed');
     const typed = new TypedResponse(baseResponse(readableOf('x')), () => {
       calls += 1;
       return Promise.reject(failure);
     });
-    expect(typed.value()).rejects.toBe(failure);
-    expect(typed.value()).rejects.toBe(failure);
+    await expect(typed.value()).rejects.toBe(failure);
+    await expect(typed.value()).rejects.toBe(failure);
     expect(calls).toBe(1);
   });
 
@@ -80,7 +80,7 @@ describe('TypedResponse', () => {
 });
 
 describe('memoization covers a synchronously-throwing parser (HTTP-44)', () => {
-  test('the handler runs once even when it throws before returning a promise', () => {
+  test('the handler runs once even when it throws before returning a promise', async () => {
     let calls = 0;
     // Typed `=> Promise<T>` but not `async`: validating an argument before the first await is ordinary,
     // and a bare `??=` never completes the assignment when the right-hand side throws.
@@ -92,12 +92,12 @@ describe('memoization covers a synchronously-throwing parser (HTTP-44)', () => {
       },
     );
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      expect(typed.value()).rejects.toThrow('sync boom');
+      await expect(typed.value()).rejects.toThrow('sync boom');
     }
     expect(calls).toBe(1);
   });
 
-  test('the same rejected promise is handed back, never a second body read', () => {
+  test('the same rejected promise is handed back, never a second body read', async () => {
     const typed = new TypedResponse<string>(
       baseResponse(readableOf('x')),
       () => {
@@ -106,6 +106,6 @@ describe('memoization covers a synchronously-throwing parser (HTTP-44)', () => {
     );
     const first = typed.value();
     expect(typed.value()).toBe(first);
-    expect(first).rejects.toThrow('sync boom');
+    await expect(first).rejects.toThrow('sync boom');
   });
 });

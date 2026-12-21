@@ -45,8 +45,7 @@ test('a fully consumed stream releases without an explicit close (SSE-24)', asyn
 
 test('a partial consume followed by close releases exactly once (SSE-25, SSE-23)', async () => {
   const {stream, closes} = streamOver('data: a\n\ndata: b\n\ndata: c\n\n');
-  for await (const event of stream) {
-    void event;
+  for await (const _event of stream) {
     break;
   }
   await stream.close();
@@ -55,8 +54,7 @@ test('a partial consume followed by close releases exactly once (SSE-25, SSE-23)
 
 test('an early break alone releases, via the iterator protocol (SSE-25)', async () => {
   const {stream, closes} = streamOver('data: a\n\ndata: b\n\n');
-  for await (const event of stream) {
-    void event;
+  for await (const _event of stream) {
     break;
   }
   expect(closes()).toBe(1);
@@ -72,8 +70,8 @@ test('close is idempotent — three calls release once (SSE-28)', async () => {
 
 test('close after an automatic release keeps the count at one (SSE-28)', async () => {
   const {stream, closes} = streamOver('data: a\n\n');
-  for await (const event of stream) {
-    void event;
+  for await (const _event of stream) {
+    /* drain */
   }
   await stream.close();
   expect(closes()).toBe(1);
@@ -100,11 +98,11 @@ test('a close observed between pulls ends iteration cleanly (SSE-27, SSE-31)', a
   expect(closes()).toBe(1);
 });
 
-test('an explicit close whose release fails propagates (SSE-30)', () => {
+test('an explicit close whose release fails propagates (SSE-30)', async () => {
   const {stream} = streamOver('data: a\n\n', () =>
     Promise.reject(new IoError('close failed')),
   );
-  expect(stream.close()).rejects.toBeInstanceOf(IoError);
+  await expect(stream.close()).rejects.toBeInstanceOf(IoError);
 });
 
 test('a release failure on the clean-terminal path is swallowed, not thrown (SSE-30)', async () => {
@@ -155,8 +153,8 @@ test('a mid-stream read failure releases before propagating, with the close erro
 
   let caught: unknown;
   try {
-    for await (const event of stream) {
-      void event;
+    for await (const _event of stream) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -193,8 +191,8 @@ test('a release failure during an in-flight error is reported exactly once (SSE-
 
   let caught: unknown;
   try {
-    for await (const event of stream) {
-      void event;
+    for await (const _event of stream) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -225,8 +223,8 @@ test('sseStreamFrom binds lifecycle to the response body (SSE-32)', async () => 
     },
   } as unknown as Parameters<typeof sseStreamFrom>[0];
 
-  for await (const event of sseStreamFrom(response)) {
-    void event;
+  for await (const _event of sseStreamFrom(response)) {
+    /* drain */
   }
   expect(responseClosed).toBe(1);
 });
@@ -247,8 +245,7 @@ test('the disposal member releases exactly once where the runtime has it (styleg
   )[asyncDispose];
   expect(dispose).toBeDefined();
 
-  for await (const event of stream) {
-    void event;
+  for await (const _event of stream) {
     break;
   }
   await dispose?.call(stream);
@@ -320,8 +317,7 @@ test('sseStreamFrom releases the byte source as well as the response (SSE-23, SS
   } as unknown as Parameters<typeof sseStreamFrom>[0];
 
   const stream = sseStreamFrom(response);
-  for await (const event of stream) {
-    void event;
+  for await (const _event of stream) {
     break;
   }
   await stream.close();
@@ -394,7 +390,7 @@ test('close during a pending read surfaces as an IoError, releasing exactly once
   const pending = iterator.next();
   await stream.close();
 
-  expect(pending).rejects.toBeInstanceOf(IoError);
+  await expect(pending).rejects.toBeInstanceOf(IoError);
   expect(closeCount).toBe(1);
   expect(controllerRef).toBeDefined();
 });
@@ -440,8 +436,8 @@ test('normal stream close removes the abort event listener from the signal', asy
   expect(addCount).toBe(1);
   expect(removeCount).toBe(0);
 
-  for await (const event of stream) {
-    void event;
+  for await (const _event of stream) {
+    /* drain */
   }
   expect(removeCount).toBe(1);
 });
@@ -495,7 +491,7 @@ test('close() awaits in-flight quiet release and propagates any release error (S
   const testError = new Error('teardown failed');
   finishRelease(testError);
 
-  expect(closePromise).rejects.toThrow(testError);
+  await expect(closePromise).rejects.toThrow(testError);
   await pendingNext;
   expect(releaseFinished).toBe(true);
 });
@@ -578,13 +574,13 @@ test('bindAbort routes release failure to onReleaseFailure', async () => {
     close: () => Promise.reject(closeError),
   } as unknown as Parameters<typeof sseStreamFrom>[0];
 
-  const stream = sseStreamFrom(response, {
+  // Constructed only for the abort binding it installs; nothing reads the stream itself.
+  sseStreamFrom(response, {
     signal: controller.signal,
     onReleaseFailure: err => {
       releaseFailure = err;
     },
   });
-  void stream;
 
   controller.abort();
   // Allow microtasks to settle

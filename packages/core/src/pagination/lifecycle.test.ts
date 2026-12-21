@@ -99,8 +99,7 @@ test('taking one item and stopping closes that page and fetches no second page (
     strategy: twoPageStrategy(),
   });
 
-  for await (const item of paginator.items()) {
-    void item;
+  for await (const _item of paginator.items()) {
     break;
   }
 
@@ -117,8 +116,7 @@ test('breaking out of the page view closes the held page (PAGE-12)', async () =>
     strategy: twoPageStrategy(),
   });
 
-  for await (const page of paginator.pages()) {
-    void page;
+  for await (const _page of paginator.pages()) {
     break;
   }
 
@@ -172,15 +170,15 @@ test('the page view is single-use at the ITERATOR level too (PAGE-14)', async ()
   });
   const view = paginator.pages();
 
-  for await (const page of view) {
-    void page;
+  for await (const _page of view) {
+    /* drain */
   }
   const sendsAfterFirstPass = transport.sendCount;
 
   let caught: unknown;
   try {
-    for await (const page of view) {
-      void page;
+    for await (const _page of view) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -202,8 +200,8 @@ test('a transport failure surfaces the original cause, unwrapped (PAGE-28)', asy
 
   let caught: unknown;
   try {
-    for await (const page of paginator.pages()) {
-      void page;
+    for await (const _page of paginator.pages()) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -240,8 +238,8 @@ test('advancing closes the held page before next send, and surfaces close error 
 
   let caught: unknown;
   try {
-    for await (const page of paginator.pages()) {
-      void page;
+    for await (const _page of paginator.pages()) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -267,8 +265,8 @@ test('a parse failure closes the response inline and propagates the parse error 
 
   let caught: unknown;
   try {
-    for await (const page of paginator.pages()) {
-      void page;
+    for await (const _page of paginator.pages()) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -303,8 +301,8 @@ test('a close failure during a parse failure is suppressed, not masking (PAGE-13
 
   let caught: unknown;
   try {
-    for await (const page of paginator.pages()) {
-      void page;
+    for await (const _page of paginator.pages()) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -337,8 +335,8 @@ test('a close error while releasing a held page surfaces rather than being swall
 
   let caught: unknown;
   try {
-    for await (const page of paginator.pages()) {
-      void page;
+    for await (const _page of paginator.pages()) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -376,8 +374,8 @@ test('a close failure while advancing stops walk before dispatching next request
 
   let caught: unknown;
   try {
-    for await (const page of paginator.pages()) {
-      void page;
+    for await (const _page of paginator.pages()) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -393,8 +391,8 @@ test.each([
     'full drain of the page view',
     2,
     async (paginator: Paginator<string>) => {
-      for await (const page of paginator.pages()) {
-        void page;
+      for await (const _page of paginator.pages()) {
+        /* drain */
       }
     },
   ],
@@ -402,8 +400,8 @@ test.each([
     'full drain of the item view',
     2,
     async (paginator: Paginator<string>) => {
-      for await (const item of paginator.items()) {
-        void item;
+      for await (const _item of paginator.items()) {
+        /* drain */
       }
     },
   ],
@@ -411,8 +409,7 @@ test.each([
     'early break from the page view',
     1,
     async (paginator: Paginator<string>) => {
-      for await (const page of paginator.pages()) {
-        void page;
+      for await (const _page of paginator.pages()) {
         break;
       }
     },
@@ -422,8 +419,7 @@ test.each([
     1,
     async (paginator: Paginator<string>) => {
       try {
-        for await (const page of paginator.pages()) {
-          void page;
+        for await (const _page of paginator.pages()) {
           throw new Error('consumer blew up');
         }
       } catch {
@@ -479,8 +475,8 @@ test.each([
 
     let caught: unknown;
     try {
-      for await (const page of paginator.pages()) {
-        void page;
+      for await (const _page of paginator.pages()) {
+        /* drain */
       }
     } catch (e: unknown) {
       caught = e;
@@ -513,8 +509,8 @@ test('a close failure while rejecting a malformed PageInfo is suppressed, not ma
 
   let caught: unknown;
   try {
-    for await (const page of paginator.pages()) {
-      void page;
+    for await (const _page of paginator.pages()) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;

@@ -146,8 +146,8 @@ test('options bag is passed to first and next as the identical mutable instance 
     },
   });
 
-  for await (const page of iterable) {
-    void page;
+  for await (const _page of iterable) {
+    /* drain */
   }
 
   expect(received[0]).toBe(received[1]);
@@ -169,8 +169,8 @@ test('options.nextLink and options.continuationToken are populated before next()
     },
   });
 
-  for await (const page of iterable) {
-    void page;
+  for await (const _page of iterable) {
+    /* drain */
   }
 
   expect(optionsSeen).toHaveLength(1);
@@ -190,8 +190,8 @@ test('pages are closed as the consumer advances and at exhaustion (PAGE-3, PAGE-
       Promise.resolve({page: fakePage(['b'], () => closed.push('b'))}),
   });
 
-  for await (const page of iterable) {
-    void page;
+  for await (const _page of iterable) {
+    /* drain */
   }
 
   expect(closed).toEqual(['a', 'b']);
@@ -218,8 +218,7 @@ test('the cap bounds a fetcher pair that never terminates, fetching nothing extr
   });
 
   let delivered = 0;
-  for await (const page of iterable) {
-    void page;
+  for await (const _page of iterable) {
     delivered += 1;
   }
 
@@ -256,14 +255,14 @@ test('the fetcher view is single-use at the iterator level, and does not re-run 
     },
   });
 
-  for await (const page of iterable) {
-    void page;
+  for await (const _page of iterable) {
+    /* drain */
   }
 
   let caughtView: unknown;
   try {
-    for await (const page of iterable) {
-      void page;
+    for await (const _page of iterable) {
+      /* drain */
     }
   } catch (e: unknown) {
     caughtView = e;
@@ -289,8 +288,8 @@ test('a throwing next fetcher propagates its failure and closes previous page (P
 
   let caught: unknown;
   try {
-    for await (const page of iterable) {
-      void page;
+    for await (const _page of iterable) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;
@@ -321,8 +320,8 @@ test('a close failure while advancing stops the walk before next fetch (PAGE-12,
 
   let caught: unknown;
   try {
-    for await (const page of iterable) {
-      void page;
+    for await (const _page of iterable) {
+      /* drain */
     }
   } catch (e: unknown) {
     caught = e;

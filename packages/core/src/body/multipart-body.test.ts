@@ -342,14 +342,14 @@ describe('a part media type cannot break the framing (HTTP-51)', () => {
 });
 
 describe('MultipartBody failure propagation (RECOV-12)', () => {
-  test('surfaces the sink failure, not a close TypeError', () => {
+  test('surfaces the sink failure, not a close TypeError', async () => {
     const body = multipartBody([{name: 'a', body: stringBody('x')}], 'B');
     const sink = new WritableStream<Uint8Array>({
       write: () => {
         throw new Error('SOCKET GONE');
       },
     });
-    expect(body.writeTo(sink)).rejects.toThrow('SOCKET GONE');
+    await expect(body.writeTo(sink)).rejects.toThrow('SOCKET GONE');
   });
 });
 

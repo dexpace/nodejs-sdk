@@ -20,11 +20,10 @@ test('Serde bundles exactly one serializer and one deserializer for one media ty
 
 test('an implementation without mediaType is rejected (negative case, styleguide 11.6)', () => {
   // @ts-expect-error -- SEAM-19: mediaType is required and never defaulted; omitting it must not compile
-  const missingMediaType: Serde = {
+  const _missingMediaType: Serde = {
     serializer: {} as Serializer,
     deserializer: {} as Deserializer,
   };
-  void missingMediaType;
 });
 
 test("decode's return type is driven by the schema argument, not by the bundle", () => {

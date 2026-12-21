@@ -137,22 +137,22 @@ describe('media types are header-safe (HTTP-26/HTTP-51)', () => {
 });
 
 describe('a write failure is never masked by the close (RECOV-12, RETRY-2)', () => {
-  test('ByteArrayBody surfaces the sink failure', () => {
-    expect(
+  test('ByteArrayBody surfaces the sink failure', async () => {
+    await expect(
       byteArrayBody(Uint8Array.from([1, 2])).writeTo(failingSink()),
     ).rejects.toThrow('SOCKET GONE');
   });
 
-  test('StringBody surfaces the sink failure', () => {
-    expect(stringBody('hi').writeTo(failingSink())).rejects.toThrow(
+  test('StringBody surfaces the sink failure', async () => {
+    await expect(stringBody('hi').writeTo(failingSink())).rejects.toThrow(
       'SOCKET GONE',
     );
   });
 
-  test('FormUrlEncodedBody surfaces the sink failure', () => {
-    expect(formUrlEncodedBody({a: 'b'}).writeTo(failingSink())).rejects.toThrow(
-      'SOCKET GONE',
-    );
+  test('FormUrlEncodedBody surfaces the sink failure', async () => {
+    await expect(
+      formUrlEncodedBody({a: 'b'}).writeTo(failingSink()),
+    ).rejects.toThrow('SOCKET GONE');
   });
 });
 
