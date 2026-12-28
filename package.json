@@ -33,7 +33,7 @@
     "@types/bun": "latest",
     "eslint": "^10",
     "fast-check": "catalog:",
-    "globals": "^17.13.0",
+    "globals": "^17.15.1",
     "gts": "^7",
     "mitata": "^1",
     "publint": "^0.3",
