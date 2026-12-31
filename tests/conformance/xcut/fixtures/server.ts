@@ -27,19 +27,43 @@ const LARGE_BODY_BYTES = 10 * 1024 * 1024;
 /** `/slow`'s default stall, long enough that no cancellation under test wins its race by luck. */
 const SLOW_RESPONSE_MS = 5_000;
 
-/** Reflects back what actually arrived, so a test can prove which credentials survived a hop. */
+/** Reflects back what actually arrived, so a test can prove which credentials and body survived a hop. */
 function echo(req: IncomingMessage, res: ServerResponse, url: URL): void {
-  res.writeHead(200, {'content-type': 'application/json'});
-  res.end(
-    JSON.stringify({
-      path: url.pathname,
-      query: Object.fromEntries(url.searchParams),
-      method: req.method ?? null,
-      authorization: req.headers.authorization ?? null,
-      cookie: req.headers.cookie ?? null,
-      proxyAuthorization: req.headers['proxy-authorization'] ?? null,
-    }),
-  );
+  const chunks: Buffer[] = [];
+  req.on('data', (chunk: Buffer) => {
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(
+      JSON.stringify({
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams),
+        method: req.method ?? null,
+        authorization: req.headers.authorization ?? null,
+        cookie: req.headers.cookie ?? null,
+        proxyAuthorization: req.headers['proxy-authorization'] ?? null,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }),
+    );
+  });
+}
+
+/** Drains any inbound request body before replying with a redirect, keeping keep-alive sockets clean. */
+function sendRedirect(
+  req: IncomingMessage,
+  res: ServerResponse,
+  target: {readonly url: URL; readonly location: string},
+): void {
+  const status = Number(target.url.searchParams.get('status') ?? '302');
+  req.resume();
+  req.on('end', () => {
+    res.writeHead(status, {
+      location: target.location,
+      'content-type': 'text/plain',
+    });
+    res.end(`redirect ${String(status)}`);
+  });
 }
 
 /** The routes shared by both origins. `crossOrigin` is the OTHER origin, for the two-hop redirect. */
@@ -88,12 +112,10 @@ function route(
       return;
     }
     case '/redirect-same-origin':
-      res.writeHead(302, {location: '/echo'});
-      res.end();
+      sendRedirect(req, res, {url, location: '/echo'});
       return;
     case '/redirect-cross-origin':
-      res.writeHead(302, {location: `${crossOrigin}/echo`});
-      res.end();
+      sendRedirect(req, res, {url, location: `${crossOrigin}/echo`});
       return;
     case '/redirect-secret-target': {
       // A method-preserving 307 whose Location carries a credential-shaped query value, echoed back

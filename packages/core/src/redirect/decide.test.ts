@@ -17,7 +17,9 @@
 // REDIR-5 (the 303 GET rebuild drops the body and every Content-* header), REDIR-3/REDIR-4 (a followed
 // method-preserving redirect keeps the original method), and REDIR-3's eligibility reference point -- the
 // CURRENT hop's method rather than the spec's literal "original request method", recorded as a deliberate
-// reading in docs/deviations.md under "Deviations recorded outside a phase" (2026-09-04, audit #67 / #69).
+// reading in docs/deviations.md under "Deviations recorded outside a phase" (2026-09-04, audit #67 / #69),
+// and the cross-origin body guard refusing body-preserving redirects to a foreign origin (REDIR-8/REDIR-9,
+// issue #190, recorded in docs/deviations.md).
 import {describe, expect, test} from 'bun:test';
 import fc from 'fast-check';
 import type {Body} from '../body/body.js';
@@ -961,5 +963,206 @@ describe('the followed request carries the body instance itself', () => {
     expect(decision.kind).toBe('follow');
     if (decision.kind === 'follow')
       expect(decision.nextRequest.body).toBe(body);
+  });
+});
+
+describe('cross-origin body guard -- refuses sending body to a foreign host (REDIR-8/REDIR-9)', () => {
+  const SECRET_BODY = stringBody('client_id=app&client_secret=TOP_SECRET');
+
+  test('301/302/307/308 cross-origin with a replayable body returns-current', () => {
+    const methods: readonly Method[] = ['POST', 'PUT', 'PATCH'];
+    const statuses: readonly number[] = [301, 302, 307, 308];
+    for (const method of methods) {
+      const settings = redirectSettings({
+        allowedMethods: new Set<Method>(['GET', 'HEAD', method]),
+      });
+      for (const status of statuses) {
+        const request = aRequest({
+          method,
+          url: 'https://api.example.com/oauth/token',
+          body: SECRET_BODY,
+        });
+        const decision = decide(
+          aResponse(status, 'https://evil.test/steal'),
+          contextFor(request),
+          settings,
+        );
+        expect(decision).toEqual({
+          kind: 'return-current',
+          reason: 'cross-origin-body',
+        });
+        expect(Object.isFrozen(decision)).toBe(true);
+      }
+    }
+  });
+
+  test('a custom predicate does NOT bypass the cross-origin body guard (REDIR-20)', () => {
+    for (const status of [301, 302, 307, 308]) {
+      const request = aRequest({
+        method: 'POST',
+        url: 'https://api.example.com/oauth/token',
+        body: SECRET_BODY,
+      });
+      const decision = decide(
+        aResponse(status, 'https://evil.test/steal'),
+        contextFor(request),
+        redirectSettings({predicate: () => true}),
+      );
+      expect(decision).toEqual({
+        kind: 'return-current',
+        reason: 'cross-origin-body',
+      });
+    }
+  });
+
+  test('cross-origin 307 with a non-replayable body returns-current instead of blaming replayability', () => {
+    const request = aRequest({
+      method: 'POST',
+      url: 'https://api.example.com/upload',
+      body: oneShotBody(),
+    });
+    const decision = decide(
+      aResponse(307, 'https://evil.test/steal'),
+      contextFor(request),
+      redirectSettings({
+        allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+      }),
+    );
+    expect(decision).toEqual({
+      kind: 'return-current',
+      reason: 'cross-origin-body',
+    });
+  });
+});
+
+describe('cross-origin body guard -- origin boundaries and downgrade precedence', () => {
+  const SECRET_BODY = stringBody('client_secret=TOP_SECRET');
+  const postSettings = redirectSettings({
+    allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+  });
+
+  test('differs by port, protocol-relative foreign host, or scheme upgrade -> cross-origin-body', () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ['https://api.example.com/a', 'https://api.example.com:8443/b'],
+      ['https://api.example.com/a', '//evil.test/steal'],
+      ['http://api.example.com/a', 'https://api.example.com/b'],
+    ];
+    for (const [from, location] of cases) {
+      const request = aRequest({method: 'POST', url: from, body: SECRET_BODY});
+      const decision = decide(
+        aResponse(307, location),
+        contextFor(request),
+        postSettings,
+      );
+      expect(decision).toEqual({
+        kind: 'return-current',
+        reason: 'cross-origin-body',
+      });
+    }
+  });
+
+  test('HTTPS->HTTP downgrade with body still fails with SchemeDowngradeError by default (REDIR-15)', () => {
+    const request = aRequest({
+      method: 'POST',
+      url: 'https://api.example.com/a',
+      body: SECRET_BODY,
+    });
+    const decision = decide(
+      aResponse(307, 'http://api.example.com/b'),
+      contextFor(request),
+      postSettings,
+    );
+    expect(decision.kind).toBe('fail');
+    if (decision.kind === 'fail') {
+      expect(decision.error).toBeInstanceOf(SchemeDowngradeError);
+    }
+  });
+
+  test('opted-in HTTPS->HTTP downgrade with body is still cross-origin and does not resend the body', () => {
+    const request = aRequest({
+      method: 'POST',
+      url: 'https://api.example.com/a',
+      body: SECRET_BODY,
+    });
+    const decision = decide(
+      aResponse(307, 'http://api.example.com/b'),
+      contextFor(request),
+      redirectSettings({
+        allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+        allowSchemeDowngrade: true,
+      }),
+    );
+    expect(decision).toEqual({
+      kind: 'return-current',
+      reason: 'cross-origin-body',
+    });
+  });
+});
+
+describe('cross-origin body guard -- permitted cases still follow', () => {
+  const SECRET_BODY = stringBody('client_secret=TOP_SECRET');
+  const postSettings = redirectSettings({
+    allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+  });
+
+  test('same-origin 307 and 308 with a replayable body still follow with body preserved', () => {
+    for (const [status, location] of [
+      [307, 'https://example.com/b'],
+      [308, 'https://EXAMPLE.COM:443/b'],
+    ] as const) {
+      const request = aRequest({
+        method: 'POST',
+        url: 'https://example.com/a',
+        body: SECRET_BODY,
+      });
+      const decision = decide(
+        aResponse(status, location),
+        contextFor(request),
+        postSettings,
+      );
+      expect(decision.kind).toBe('follow');
+      if (decision.kind === 'follow') {
+        expect(decision.crossOrigin).toBe(false);
+        expect(decision.nextRequest.body).toBe(SECRET_BODY);
+      }
+    }
+  });
+
+  test('cross-origin 307 and 308 on POST with NO body still follow', () => {
+    for (const status of [307, 308]) {
+      const request = aRequest({method: 'POST', url: 'https://example.com/a'});
+      const decision = decide(
+        aResponse(status, 'https://other.example/b'),
+        contextFor(request),
+        postSettings,
+      );
+      expect(decision.kind).toBe('follow');
+      if (decision.kind === 'follow') {
+        expect(decision.crossOrigin).toBe(true);
+        expect(decision.nextRequest.method).toBe('POST');
+        expect(decision.nextRequest.body).toBeUndefined();
+      }
+    }
+  });
+
+  test('cross-origin 303 on POST with a body still follows as bodyless GET (REDIR-5)', () => {
+    for (const body of [SECRET_BODY, oneShotBody()]) {
+      const request = aRequest({
+        method: 'POST',
+        url: 'https://example.com/a',
+        body,
+      });
+      const decision = decide(
+        aResponse(303, 'https://other.example/b'),
+        contextFor(request),
+        redirectSettings({allow303: true}),
+      );
+      expect(decision.kind).toBe('follow');
+      if (decision.kind === 'follow') {
+        expect(decision.crossOrigin).toBe(true);
+        expect(decision.nextRequest.method).toBe('GET');
+        expect(decision.nextRequest.body).toBeUndefined();
+      }
+    }
   });
 });

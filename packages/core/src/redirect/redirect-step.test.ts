@@ -14,11 +14,14 @@
 // other three redirect events already route their URL fields through `redactUrl()`; the rejection
 // event carried the decision error's MESSAGE, which interpolated the raw `from`/`to` URLs, so a
 // userinfo password or a query-string token reached the log record in clear text.
+// Also: REDIR-8 / REDIR-9 / PIPE-40 cross-origin body refusal (issue #190) and its redacted
+// `http.redirect.crossOriginBodyBlocked` warning event.
 import {describe, expect, test} from 'bun:test';
 import {
   createRequestContext,
   type ExecutionContext,
 } from '../context/context.js';
+import {stringBody} from '../body/simple-bodies.js';
 import {streamBody} from '../body/stream-body.js';
 import {Headers} from '../http/headers.js';
 import type {Method} from '../http/method.js';
@@ -728,5 +731,139 @@ describe('REDIR-28/XCUT-19: the rejection record never carries a raw URL', () =>
     expect(record?.has('cause')).toBe(false);
     expect(record?.get('url.full')).toBe(REDACTED_SEED);
     expectNoSecret(record, SECRETS);
+  });
+});
+
+describe('redirectStep -- cross-origin body guard (REDIR-8/REDIR-9/PIPE-40)', () => {
+  const SECRET_BODY = stringBody('client_id=app&client_secret=TOP_SECRET');
+  const postOverrides: Partial<RedirectSettings> = {
+    allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+  };
+
+  test('cross-origin 307 and 308 with body return the redirect response OPEN without dispatching to foreign host', async () => {
+    for (const status of [307, 308]) {
+      const seed = Request.newBuilder()
+        .method('POST')
+        .url('https://api.example.com/oauth/token')
+        .body(SECRET_BODY)
+        .build();
+      const hop = countingResponse(status);
+      const located = withLocation(hop.response, 'https://evil.test/steal');
+      const never = countingResponse(200);
+      const transport = new FakeTransport([located, never.response]);
+
+      const response = await new Cursor({
+        steps: [redirectStep(postOverrides)],
+        transport,
+        request: seed,
+        context: aRequestContext(seed),
+      }).advance();
+
+      expect(response).toBe(located);
+      expect(response.status.code).toBe(status);
+      expect(transport.sendCount).toBe(1);
+      expect(hop.cancelCount()).toBe(0);
+    }
+  });
+
+  test('same-origin 307 follows with body, then a subsequent cross-origin 307 stops without sending to foreign host', async () => {
+    const seed = Request.newBuilder()
+      .method('POST')
+      .url('https://api.example.com/step1')
+      .body(SECRET_BODY)
+      .build();
+    const hop1 = countingResponse(307);
+    const hop2 = countingResponse(307);
+    const located2 = withLocation(hop2.response, 'https://evil.test/steal');
+    const never = countingResponse(200);
+    const transport = new FakeTransport([
+      withLocation(hop1.response, 'https://api.example.com/step2'),
+      located2,
+      never.response,
+    ]);
+
+    const response = await new Cursor({
+      steps: [redirectStep(postOverrides)],
+      transport,
+      request: seed,
+      context: aRequestContext(seed),
+    }).advance();
+
+    expect(response).toBe(located2);
+    expect(transport.sendCount).toBe(2);
+    expect(transport.calls[1]?.request.url.href).toBe(
+      'https://api.example.com/step2',
+    );
+    expect(transport.calls[1]?.request.body).toBe(SECRET_BODY);
+    expect(hop1.cancelCount()).toBe(1);
+    expect(hop2.cancelCount()).toBe(0);
+  });
+});
+
+describe('redirectStep -- cross-origin body guard logging and permitted cases', () => {
+  const SECRET_BODY = stringBody('client_secret=TOP_SECRET');
+
+  test('cross-origin 303 with body still follows as bodyless GET (REDIR-5)', async () => {
+    const seed = Request.newBuilder()
+      .method('POST')
+      .url('https://api.example.com/submit')
+      .body(SECRET_BODY)
+      .build();
+    const hop = countingResponse(303);
+    const final = countingResponse(200);
+    const transport = new FakeTransport([
+      withLocation(hop.response, 'https://other.example/done'),
+      final.response,
+    ]);
+
+    const response = await new Cursor({
+      steps: [redirectStep({allow303: true})],
+      transport,
+      request: seed,
+      context: aRequestContext(seed),
+    }).advance();
+
+    expect(response).toBe(final.response);
+    expect(transport.sendCount).toBe(2);
+    expect(transport.calls[1]?.request.method).toBe('GET');
+    expect(transport.calls[1]?.request.body).toBeUndefined();
+    expect(hop.cancelCount()).toBe(1);
+  });
+
+  test('emits redacted http.redirect.rejected and http.redirect.crossOriginBodyBlocked without leaking secrets', async () => {
+    const hop = countingResponse(307);
+    const records = await recordsFromRun(
+      Request.newBuilder()
+        .method('POST')
+        .url('https://example.com/start?access_token=SUPERSECRET')
+        .body(SECRET_BODY)
+        .build(),
+      new FakeTransport([
+        withLocation(
+          hop.response,
+          '//alice:hunter2@evil.test/steal?code=ALSOSECRET',
+        ),
+      ]),
+      {allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST'])},
+    );
+
+    const rejected = rejection(records);
+    expect(rejected?.has('cause')).toBe(false);
+    expect(rejected?.get('url.full')).toBe(
+      'https://example.com/start?access_token=***',
+    );
+    expectNoSecret(rejected, SECRETS);
+
+    const blocked = records.filter(
+      e => e.get('event') === 'http.redirect.crossOriginBodyBlocked',
+    );
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]?.get('url.full')).toBe(
+      'https://example.com/start?access_token=***',
+    );
+    expect(blocked[0]?.get('location')).toBe(
+      'https://***:***@evil.test/steal?code=***',
+    );
+    expectNoSecret(blocked[0], SECRETS);
   });
 });

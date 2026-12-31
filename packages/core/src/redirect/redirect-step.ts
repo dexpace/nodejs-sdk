@@ -49,9 +49,21 @@ async function decideOrClose(
 }
 
 /**
- * REDIR-28's loop-detected and malformed-Location events, the two that were blocked on `decide()`
- * carrying a reason. Both fire alongside `http.redirect.rejected`, which says only THAT the hop
- * stopped.
+ * Resolves `rawLocation` against the hop's request URL before redacting so protocol-relative
+ * targets (`//user:pass@host/path`) are parsed as full URLs and have userinfo and query values
+ * redacted too (OBS-11, OBS-12, XCUT-19).
+ */
+function redactResolvedLocation(
+  rawLocation: string | undefined,
+  base: URL,
+): string {
+  return redactUrl(new URL(rawLocation ?? '', base));
+}
+
+/**
+ * Structured stop-reason events (REDIR-28's loop-detected and malformed-Location events, plus the
+ * cross-origin body guard's block event). Each fires alongside `http.redirect.rejected`, which says
+ * only THAT the hop stopped.
  *
  * The malformed-Location event logs the header **raw**, unredacted -- REDIR-28's own carve-out:
  * the value failed to parse into a URL, so `redactUrl` has nothing to key off, and a port receiving
@@ -81,6 +93,15 @@ function emitStopReason(stop: {
         .event('http.redirect.malformedLocation')
         .field('url.full', redactUrl(request.url))
         .field('location.raw', rawLocation ?? '')
+        .emit();
+      return;
+    }
+    if (reason === 'cross-origin-body') {
+      getGlobalLogger()
+        .atLevel('warning')
+        .event('http.redirect.crossOriginBodyBlocked')
+        .field('url.full', redactUrl(request.url))
+        .field('location', redactResolvedLocation(rawLocation, request.url))
         .emit();
     }
   } catch {
@@ -160,8 +181,8 @@ function emitFollowEvents(
  * **Response lifecycle** (PIPE-40/REDIR-22): a superseded intermediate response is closed before the next
  * hop's dispatch; on `'fail'` the current response is closed before the error propagates; on every
  * `'return-current'` outcome -- not-a-redirect, opted-out, malformed or missing Location, loop detected,
- * hop cap reached -- the response is returned OPEN, the caller's to close. Close-responsibility passes
- * outward.
+ * hop cap reached, cross-origin body blocked -- the response is returned OPEN, the caller's to close.
+ * Close-responsibility passes outward.
  *
  * **What a caller catches.** Normally the decision's own error -- `SchemeDowngradeError`,
  * `NonReplayableBodyError`, or whatever a caller predicate threw -- so `instanceof` works directly. In

@@ -55,7 +55,13 @@ export type RedirectStopReason =
   /** The target is already in the visited set (REDIR-16). */
   | 'loop-detected'
   /** Following would exceed `maxHops` (REDIR-17). */
-  | 'hop-cap';
+  | 'hop-cap'
+  /**
+   * A method-preserving redirect (not 303) targeted a different origin from the seed while the
+   * current request carries a body -- returned unfollowed so payloads (such as form credentials)
+   * are never re-sent to a foreign host.
+   */
+  | 'cross-origin-body';
 
 /**
  * One hop's outcome. `'return-current'` hands the live response back to the caller unclosed (REDIR-16,
@@ -94,6 +100,10 @@ const RETURN_CURRENT: Readonly<Record<RedirectStopReason, Decision>> =
       reason: 'loop-detected',
     }),
     'hop-cap': Object.freeze({kind: 'return-current', reason: 'hop-cap'}),
+    'cross-origin-body': Object.freeze({
+      kind: 'return-current',
+      reason: 'cross-origin-body',
+    }),
   });
 
 /**
@@ -197,18 +207,22 @@ function buildFollowRequest(current: Request, plan: FollowPlan): Request {
  * 5. **Hop cap** (REDIR-17) -- the one gate `maxHops: 0` always fails, which is what "disables redirect
  *    following entirely" reduces to; no separate branch.
  * 6. **Scheme-downgrade guard** (REDIR-15), keyed to the CURRENT hop's scheme, not the seed's. This is a
- *    deliberately different reference point from step 8's seed-relative cross-origin check: downgrade
+ *    deliberately different reference point from step 7's seed-relative cross-origin check: downgrade
  *    catches a single transition wherever it happens, while cross-origin must stay anchored to the
  *    origin the credential was attached at, for the whole chain.
- * 7. **Body-replayability gate** (REDIR-6); 303 is exempt because it drops the body.
- * 8. **Cross-origin determination** (REDIR-8) and header construction for the next hop.
+ * 7. **Cross-origin determination and body guards** (REDIR-8, REDIR-6): 303 drops the body and skips
+ *    both checks. For any body-preserving redirect (301/302/307/308) whose current request carries a
+ *    body, a cross-origin target returns `'cross-origin-body'` unfollowed (even under a custom
+ *    predicate, and even if the body is non-replayable, so payloads never leave the seed origin);
+ *    same-origin targets then check `body.replayable` (REDIR-6).
+ * 8. **Header and request construction** (REDIR-5/7/9/10/11) for the next hop.
  *
  * **Scope of the predicate override.** REDIR-20's "MUST fully override the built-in decision" is read
  * here as scoped to the code/method eligibility question only -- not as license to bypass steps 4-7's
  * wire-safety invariants, which the same spec document states as unconditional MUSTs elsewhere. A
  * caller predicate opting to follow a 307 with a non-replayable body still cannot make that body
- * re-sendable. If this reading is wrong the fix is narrow and mechanical: gate step 3 onward behind the
- * predicate's answer. Recorded in the design doc's Deviation Ledger.
+ * re-sendable, and opting into POST redirects still cannot send a request body to a foreign origin.
+ * Recorded in `docs/deviations.md`.
  *
  * @param response - the hop's response.
  * @param context - the current request, the seed origin, the live visited set, and the hop count.
@@ -267,11 +281,14 @@ export function decide(
 
   const status = response.status.code;
   const body = currentRequest.body;
-  if (status !== 303 && body !== undefined && !body.replayable) {
-    return {kind: 'fail', error: new NonReplayableBodyError(target.href)};
+  const crossOrigin = isCrossOrigin(seedOrigin, target);
+  if (status !== 303 && body !== undefined) {
+    if (crossOrigin) return RETURN_CURRENT['cross-origin-body'];
+    if (!body.replayable) {
+      return {kind: 'fail', error: new NonReplayableBodyError(target.href)};
+    }
   }
 
-  const crossOrigin = isCrossOrigin(seedOrigin, target);
   return {
     kind: 'follow',
     nextRequest: buildFollowRequest(currentRequest, {
