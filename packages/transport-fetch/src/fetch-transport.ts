@@ -176,6 +176,97 @@ function toNativeHeaders(
   return native;
 }
 
+/**
+ * Releases a stream reader lock on teardown paths where the underlying read or cancel has already
+ * settled. Guarded because a concurrently transitioned stream must not fail teardown.
+ */
+function releaseReaderQuietly(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): void {
+  try {
+    reader.releaseLock();
+  } catch {
+    // Already unlocked or transitioned; teardown cannot wait on a lock release error.
+  }
+}
+
+/**
+ * Wraps a native `fetch` response body in an SDK-owned, demand-driven `ReadableStream`
+ * (`highWaterMark: 0`) that retains the native `Response` until the stream completes, errors, is
+ * cancelled, or is garbage-collected (TRANSPORT-25).
+ *
+ * On Node 20.20+/22/24, undici's `fetch` attaches a `FinalizationRegistry` to the native
+ * `Response` that cancels an unread body the moment that `Response` is collected — and a cancelled
+ * web stream reads as empty with status 200 and no error. Passing `fetchResponse.body` straight
+ * through dropped `fetchResponse` immediately, silently losing unread bodies across any GC pause.
+ * Retaining `fetchResponse` here keeps it alive while the caller holds the SDK `Response` or its
+ * `.body`, while `highWaterMark: 0` defers `getReader()` until the first pull so an abandoned
+ * unread response stays collectible and still releases its socket on GC (unlike a `WeakMap` keyed
+ * on `fetchResponse.body`, which undici's live socket pins indefinitely).
+ */
+function wrapResponseBody(
+  fetchResponse: globalThis.Response,
+): ReadableStream<Uint8Array> | null {
+  if (fetchResponse.body === null) return null;
+
+  let retainedResponse: globalThis.Response | undefined = fetchResponse;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let cancelled = false;
+
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let activeReader = reader;
+        try {
+          if (activeReader === undefined) {
+            const body = retainedResponse?.body;
+            if (body === null || body === undefined) {
+              retainedResponse = undefined;
+              controller.close();
+              return;
+            }
+            activeReader = body.getReader();
+            reader = activeReader;
+          }
+          const {done, value} = await activeReader.read();
+          if (cancelled) return;
+          if (done) {
+            reader = undefined;
+            retainedResponse = undefined;
+            releaseReaderQuietly(activeReader);
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (error) {
+          if (cancelled) return;
+          reader = undefined;
+          retainedResponse = undefined;
+          if (activeReader !== undefined) releaseReaderQuietly(activeReader);
+          throw error;
+        }
+      },
+      async cancel(reason) {
+        cancelled = true;
+        const activeReader = reader;
+        const target = retainedResponse;
+        reader = undefined;
+        retainedResponse = undefined;
+        if (activeReader !== undefined) {
+          try {
+            await activeReader.cancel(reason);
+          } finally {
+            releaseReaderQuietly(activeReader);
+          }
+          return;
+        }
+        await target?.body?.cancel(reason);
+      },
+    },
+    {highWaterMark: 0},
+  );
+}
+
 function adaptResponse(
   request: Request,
   fetchResponse: globalThis.Response,
@@ -210,7 +301,7 @@ function adaptResponse(
       .body(
         hasNoResponseBody(request.method, fetchResponse.status)
           ? null
-          : fetchResponse.body,
+          : wrapResponseBody(fetchResponse),
       )
       .build()
   );

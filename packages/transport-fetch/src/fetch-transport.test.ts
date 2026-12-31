@@ -8,7 +8,9 @@
 // unblocked), TRANSPORT-22 (an adaptation throw still closes the native response),
 // TRANSPORT-20 with RETRY-2 (a permanent misconfiguration is classified outside the IoError tree,
 // a failed exchange inside it), TRANSPORT-9 (a producer that loses the race cancels the native call
-// it raced, so no response is stranded), TRANSPORT-30
+// it raced, so no response is stranded), TRANSPORT-25 (SDK-owned pull stream lazily acquires the
+// native reader on first pull, honours highWaterMark: 0 backpressure, forwards cancellation before
+// and after first pull, and propagates read/cancel errors cleanly), TRANSPORT-30
 // (no proxy option exists at all), SEAM-30 (no producer is left running for its rejection to reach
 // Node's default unhandledRejection policy)
 import {describe, expect, test} from 'bun:test';
@@ -20,6 +22,7 @@ import {
   streamBody,
   TransportFailureError,
   type Body,
+  type Response,
 } from '@dexpace/core';
 import {fetchTransport} from './fetch-transport.js';
 
@@ -427,5 +430,201 @@ describe('fetchTransport producer-failure race (TRANSPORT-9, SEAM-30)', () => {
     const response = await transport.send(request);
     expect(await response.text()).toBe('ok');
     expect(dispatched?.aborted).toBe(false);
+  });
+});
+
+async function sendWithNativeBody(
+  body: ReadableStream<Uint8Array> | null,
+): Promise<Response> {
+  const transport = fetchTransport({
+    fetch: () => Promise.resolve(new globalThis.Response(body, {status: 200})),
+  });
+  const request = Request.newBuilder().url('http://127.0.0.1:1/x').build();
+  return transport.send(request);
+}
+
+describe('fetchTransport response body lazy pull (TRANSPORT-25)', () => {
+  test('wraps the native body, acquires its reader lazily, and honours highWaterMark: 0', async () => {
+    let pullCount = 0;
+    const chunks = [new Uint8Array([1, 2]), new Uint8Array([3, 4])];
+    const nativeBody = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          const next = chunks[pullCount];
+          pullCount += 1;
+          if (next === undefined) controller.close();
+          else controller.enqueue(next);
+        },
+      },
+      {highWaterMark: 0},
+    );
+    const response = await sendWithNativeBody(nativeBody);
+    if (response.body === null) throw new Error('expected a body stream');
+
+    // SDK-owned wrapper, not the native stream directly, and never eagerly pulled.
+    expect(response.body).not.toBe(nativeBody);
+    expect(nativeBody.locked).toBe(false);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(nativeBody.locked).toBe(false);
+    expect(pullCount).toBe(0);
+
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    expect(nativeBody.locked).toBe(true);
+    expect(pullCount).toBe(1);
+    expect(first.done).toBe(false);
+    expect(Array.from(first.value ?? [])).toEqual([1, 2]);
+    // Backpressure: highWaterMark: 0 must not pre-pull chunk 2 before the caller asks.
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(pullCount).toBe(1);
+
+    expect(Array.from((await reader.read()).value ?? [])).toEqual([3, 4]);
+    expect(pullCount).toBe(2);
+    expect((await reader.read()).done).toBe(true);
+    expect(nativeBody.locked).toBe(false);
+    reader.releaseLock();
+  });
+
+  test('preserves a null native body and handles an already-empty stream', async () => {
+    const nullRes = await sendWithNativeBody(null);
+    expect(nullRes.body).toBeNull();
+    expect((await nullRes.bytes()).byteLength).toBe(0);
+
+    const emptyBody = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.close();
+        },
+      },
+      {highWaterMark: 0},
+    );
+    const emptyRes = await sendWithNativeBody(emptyBody);
+    expect((await emptyRes.bytes()).byteLength).toBe(0);
+    expect(emptyBody.locked).toBe(false);
+  });
+});
+
+describe('fetchTransport response body cancellation (TRANSPORT-25)', () => {
+  test('forwards cancel(reason) before first pull without locking the native stream', async () => {
+    let cancelReason: unknown;
+    let pulled = false;
+    const nativeBody = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          pulled = true;
+        },
+        cancel(reason) {
+          cancelReason = reason;
+        },
+      },
+      {highWaterMark: 0},
+    );
+    const response = await sendWithNativeBody(nativeBody);
+    if (response.body === null) throw new Error('expected a body stream');
+
+    await response.body.cancel('unused-before-pull');
+    expect(pulled).toBe(false);
+    expect(nativeBody.locked).toBe(false);
+    expect(cancelReason).toBe('unused-before-pull');
+  });
+
+  test('forwards cancel(reason) after first pull and releases the native reader lock', async () => {
+    let cancelReason: unknown;
+    const nativeBody = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array([9]));
+        },
+        cancel(reason) {
+          cancelReason = reason;
+        },
+      },
+      {highWaterMark: 0},
+    );
+    const response = await sendWithNativeBody(nativeBody);
+    if (response.body === null) throw new Error('expected a body stream');
+
+    const reader = response.body.getReader();
+    expect((await reader.read()).done).toBe(false);
+    expect(nativeBody.locked).toBe(true);
+    await reader.cancel('stop-after-first');
+    reader.releaseLock();
+    expect(cancelReason).toBe('stop-after-first');
+    expect(nativeBody.locked).toBe(false);
+  });
+});
+
+describe('fetchTransport response body in-flight cancellation (TRANSPORT-25)', () => {
+  test('forwards cancel(reason) during an in-flight pull cleanly', async () => {
+    let cancelReason: unknown;
+    const nativeBody = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          return new Promise<void>(() => undefined);
+        },
+        cancel(reason) {
+          cancelReason = reason;
+        },
+      },
+      {highWaterMark: 0},
+    );
+    const response = await sendWithNativeBody(nativeBody);
+    if (response.body === null) throw new Error('expected a body stream');
+
+    const reader = response.body.getReader();
+    const pendingRead = reader.read();
+    await reader.cancel('abort-in-flight');
+    expect((await pendingRead).done).toBe(true);
+    reader.releaseLock();
+    expect(cancelReason).toBe('abort-in-flight');
+    expect(nativeBody.locked).toBe(false);
+  });
+});
+
+describe('fetchTransport response body errors (TRANSPORT-25)', () => {
+  test('propagates errors from the native stream read and unlocks it', async () => {
+    const boom = new Error('socket reset mid-body');
+    let pulls = 0;
+    const nativeBody = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) controller.enqueue(new Uint8Array([42]));
+          else controller.error(boom);
+        },
+      },
+      {highWaterMark: 0},
+    );
+    const response = await sendWithNativeBody(nativeBody);
+    expect(await rejection(response.bytes())).toBe(boom);
+    expect(nativeBody.locked).toBe(false);
+  });
+
+  test('propagates cancel errors before and after first pull and unlocks the reader', async () => {
+    const cancelError = new Error('cancel rejected');
+    const prePullBody = new ReadableStream<Uint8Array>(
+      {cancel: () => Promise.reject(cancelError)},
+      {highWaterMark: 0},
+    );
+    const preRes = await sendWithNativeBody(prePullBody);
+    expect(await rejection(preRes.close())).toBe(cancelError);
+    expect(prePullBody.locked).toBe(false);
+
+    const postPullBody = new ReadableStream<Uint8Array>(
+      {
+        pull: controller => {
+          controller.enqueue(new Uint8Array([1]));
+        },
+        cancel: () => Promise.reject(cancelError),
+      },
+      {highWaterMark: 0},
+    );
+    const postRes = await sendWithNativeBody(postPullBody);
+    if (postRes.body === null) throw new Error('expected a body stream');
+    const reader = postRes.body.getReader();
+    await reader.read();
+    reader.releaseLock();
+    expect(await rejection(postRes.close())).toBe(cancelError);
+    expect(postPullBody.locked).toBe(false);
   });
 });
