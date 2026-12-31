@@ -5,7 +5,9 @@ import type {RequestOptions} from '../http/request-options.js';
 import type {Response} from '../http/response.js';
 import type {Transport} from '../seams/transport.js';
 import {invariant} from '../invariant.js';
+import {originOf} from '../redirect/cross-origin.js';
 import {PaginationError} from './errors.js';
+import {assertSameOrigin} from './origin-guard.js';
 import {Page, type PageInfo} from './page.js';
 import type {PaginationStrategy} from './strategy.js';
 import {suppress} from '../suppress.js';
@@ -42,6 +44,12 @@ export interface PaginatorInit<T> {
  *
  * **Laziness is free** (PAGE-6): a generator body does not run until its first `.next()`, so constructing this
  * object, calling `items()`, and taking its iterator all trigger zero exchanges.
+ *
+ * **Same-origin guard** (AUTH-29; deliberate narrowing of PAGE-19): every subsequent page's request must
+ * share the scheme, host, and effective port of `initialRequest.url`. If a strategy produces a cross-origin
+ * next request — whether from an absolute `Link` header, a relative `Link` after a cross-origin redirect, or
+ * a custom strategy — iteration throws {@link PaginationError} before dispatching that request so credentials
+ * for the initial origin are never sent to another host.
  *
  * **Cancellation race** (PAGE-33), inherent and worth knowing: if `signal` aborts *before* the transport
  * delivers a response, that response never reaches this engine and releasing it is the transport's
@@ -97,6 +105,8 @@ export class Paginator<T> {
    *
    * Re-iterable, unlike {@link Paginator.pages}: PAGE-14 scopes single-use to the page-level view, and PAGE-8 requires
    * independent iterations to work.
+   *
+   * @throws PaginationError when a subsequent page's request targets a different origin than `initialRequest`.
    */
   items(): AsyncIterable<T> {
     const walk = this.#walk.bind(this);
@@ -137,6 +147,9 @@ export class Paginator<T> {
    * from the engine"), so it returns a new, independent view. Guarding `pages()` too would make the engine
    * stateful, which PAGE-8 forbids ("the engine itself MUST hold only immutable configuration and be safe to
    * share") and would break two concurrent callers sharing one `Paginator`.
+   *
+   * @throws PaginationError when iterated more than once (PAGE-14), or when a subsequent page's request
+   *   targets a different origin than `initialRequest`.
    */
   pages(): AsyncIterable<Page<T>> {
     const walk = this.#walk.bind(this);
@@ -162,6 +175,7 @@ export class Paginator<T> {
   async *#walk(): AsyncGenerator<Page<T>> {
     const {transport, strategy, initialRequest, maxPages, options, signal} =
       this.#init;
+    const initialOrigin = originOf(initialRequest.url);
     let request: Request | undefined = initialRequest;
     let fetched = 0;
     let held: Page<T> | undefined;
@@ -179,6 +193,12 @@ export class Paginator<T> {
           const previous = held;
           held = undefined;
           await previous.close();
+        }
+
+        // AUTH-29 / issue #185: refuse cross-origin next requests against the FIRST request's origin
+        // (never a redirected response's origin) before dispatching page 2+.
+        if (fetched > 0) {
+          assertSameOrigin(initialOrigin, request.url);
         }
 
         const response = await transport.send(request, options, signal);

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/pagination/fetchers.ts
 import {invariant} from '../invariant.js';
+import {originOf, type Origin} from '../redirect/cross-origin.js';
 import {PaginationError} from './errors.js';
+import {assertSameOriginLink} from './origin-guard.js';
 import type {Page} from './page.js';
 
 /**
@@ -68,10 +70,18 @@ export interface FetcherPaginationInit<T> {
  * the stream, as does an `undefined` return from either fetcher — an `undefined` first page yields an empty
  * stream rather than an error.
  *
+ * **Same-origin guard** (AUTH-29; deliberate narrowing of PAGE-19): when a page carries a `nextLink` and the
+ * first page exposed a request URL, the resolved link must share the first page's origin (scheme, host, and
+ * effective port). Cross-origin or unparseable links throw {@link PaginationError} before calling `next()`.
+ * Opaque `continuationToken` values are not treated as URLs.
+ *
  * **Single-use** (PAGE-14). This is a page-level view, so its iterator may be obtained at most once; a second
  * `for await` over the same returned value throws rather than silently restarting. Without the guard a second
  * loop would re-run `first()`, breaking PAGE-34's "exactly once" and double-consuming the walk. Call
  * `paginateWithFetchers()` again for a fresh walk — the same restart path `Paginator.pages()` offers.
+ *
+ * @throws PaginationError on invalid `maxPages` (PAGE-9), repeated iteration (PAGE-14), or a `nextLink`
+ *   that resolves to a different origin than the first page's request or cannot be parsed.
  *
  * @public
  */
@@ -110,15 +120,31 @@ export function paginateWithFetchers<T>(
   };
 }
 
+interface NextKey {
+  readonly kind: 'link' | 'token';
+  readonly value: string;
+}
+
+function pageUrl<T>(page: Page<T>): URL | undefined {
+  const request = page.request as {readonly url?: unknown} | undefined;
+  return request?.url instanceof URL ? request.url : undefined;
+}
+
 async function* driveFetchers<T>(
   init: FetcherPaginationInit<T>,
 ): AsyncGenerator<Page<T>> {
   const options: PagingOptions = {};
   let held: Page<T> | undefined;
   let delivered = 0;
+  let firstUrl: URL | undefined;
+  let initialOrigin: Origin | undefined;
 
   try {
     let current: FetcherPage<T> | undefined = await init.first(options);
+    if (current !== undefined) {
+      firstUrl = pageUrl(current.page);
+      initialOrigin = firstUrl !== undefined ? originOf(firstUrl) : undefined;
+    }
 
     while (current !== undefined) {
       const page: Page<T> = current.page;
@@ -129,16 +155,28 @@ async function* driveFetchers<T>(
       // PAGE-9: stop *before* fetching the page that would exceed the cap.
       if (init.maxPages !== undefined && delivered >= init.maxPages) return;
 
-      const key: string | undefined = nextKey(current);
-      if (key === undefined) return;
+      const next: NextKey | undefined = nextKey(current);
+      if (next === undefined) return;
 
       // PAGE-12: release previous page before calling the next fetcher to eliminate connection overlap.
       held = undefined;
       await page.close();
 
+      if (
+        next.kind === 'link' &&
+        initialOrigin !== undefined &&
+        firstUrl !== undefined
+      ) {
+        assertSameOriginLink(
+          initialOrigin,
+          next.value,
+          pageUrl(page) ?? firstUrl,
+        );
+      }
+
       options.nextLink = current.nextLink;
       options.continuationToken = current.continuationToken;
-      current = await init.next(key, options);
+      current = await init.next(next.value, options);
     }
   } finally {
     if (held !== undefined) await held.close();
@@ -146,9 +184,13 @@ async function* driveFetchers<T>(
 }
 
 /** PAGE-34: the next link wins; the continuation token is a fallback only when no usable link is present. */
-function nextKey<T>(page: FetcherPage<T>): string | undefined {
+function nextKey<T>(page: FetcherPage<T>): NextKey | undefined {
   const link = page.nextLink?.trim();
-  if (link !== undefined && link.length > 0) return link;
+  if (link !== undefined && link.length > 0) {
+    return {kind: 'link', value: link};
+  }
   const token = page.continuationToken?.trim();
-  return token !== undefined && token.length > 0 ? token : undefined;
+  return token !== undefined && token.length > 0
+    ? {kind: 'token', value: token}
+    : undefined;
 }

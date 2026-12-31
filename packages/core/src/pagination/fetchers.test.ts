@@ -330,3 +330,204 @@ test('a close failure while advancing stops the walk before next fetch (PAGE-12,
   expect(caught).toBe(closePreviousFailure);
   expect(nextCalls).toBe(0);
 });
+
+function fakePageAt<T>(
+  href: string,
+  items: readonly T[],
+  onClose: () => void,
+): Page<T> {
+  let closed = false;
+  const response = {
+    status: {code: 200},
+    headers: {get: () => undefined},
+    request: {url: new URL(href)},
+    close(): Promise<void> {
+      if (!closed) {
+        closed = true;
+        onClose();
+      }
+      return Promise.resolve();
+    },
+  } as unknown as Response;
+  return new Page(response, items);
+}
+
+test.each([
+  ['different host', 'https://evil.test/p2'],
+  ['different subdomain', 'https://sub.api.test/p2'],
+  ['protocol-relative foreign host', '//evil.test/p2'],
+  ['scheme downgrade', 'http://api.test/p2'],
+  ['different port', 'https://api.test:8443/p2'],
+  ['non-HTTP scheme', 'data:text/plain,evil'],
+  ['unparseable link', 'http://['],
+])(
+  'refuses cross-origin or unparseable nextLink (%s) before calling next() and closes page 1 (PAGE-19, AUTH-29)',
+  async (_label, nextLink) => {
+    let page1Closes = 0;
+    let nextCalls = 0;
+    const iterable = paginateWithFetchers<string>({
+      first: () =>
+        Promise.resolve({
+          page: fakePageAt('https://api.test/items?page=1', ['a'], () => {
+            page1Closes += 1;
+          }),
+          nextLink,
+        }),
+      next: () => {
+        nextCalls += 1;
+        return Promise.resolve({
+          page: fakePageAt('https://evil.test/p2', ['b'], () => undefined),
+        });
+      },
+    });
+
+    let caught: unknown;
+    try {
+      for await (const _page of iterable) {
+        /* drain */
+      }
+    } catch (e: unknown) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(PaginationError);
+    expect(nextCalls).toBe(0);
+    expect(page1Closes).toBe(1);
+  },
+);
+
+test('refuses a relative nextLink after page 2 redirected to a foreign host (PAGE-19, AUTH-29)', async () => {
+  const closed: string[] = [];
+  const nextKeys: string[] = [];
+  const iterable = paginateWithFetchers<string>({
+    first: () =>
+      Promise.resolve({
+        page: fakePageAt('https://api.test/items?page=1', ['p1'], () =>
+          closed.push('p1'),
+        ),
+        nextLink: '/items?page=2',
+      }),
+    next: key => {
+      nextKeys.push(key);
+      if (nextKeys.length > 1) {
+        return Promise.resolve({
+          page: fakePageAt('https://evil.test/p3', ['p3'], () =>
+            closed.push('p3'),
+          ),
+        });
+      }
+      // Simulates page 2 having followed a 302 redirect to evil.test, which now returns a relative nextLink.
+      return Promise.resolve({
+        page: fakePageAt('https://evil.test/p2', ['p2'], () =>
+          closed.push('p2'),
+        ),
+        nextLink: '/p3',
+      });
+    },
+  });
+
+  let caught: unknown;
+  try {
+    for await (const _page of iterable) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(PaginationError);
+  expect(nextKeys).toEqual(['/items?page=2']);
+  expect(closed).toEqual(['p1', 'p2']);
+});
+
+test.each([
+  ['relative path', 'https://api.test/items?page=1', '/items?page=2'],
+  ['query-only', 'https://api.test/items?page=1', '?page=2'],
+  [
+    'explicit HTTPS default port',
+    'https://api.test/items?page=1',
+    'https://api.test:443/items?page=2',
+  ],
+  [
+    'uppercase host',
+    'https://api.test/items?page=1',
+    'https://API.TEST/items?page=2',
+  ],
+])(
+  'allows same-origin nextLink (%s) (PAGE-19, PAGE-34)',
+  async (_label, firstHref, nextLink) => {
+    const receivedKeys: string[] = [];
+    const iterable = paginateWithFetchers<string>({
+      first: () =>
+        Promise.resolve({
+          page: fakePageAt(firstHref, ['a'], () => undefined),
+          nextLink,
+        }),
+      next: key => {
+        receivedKeys.push(key);
+        return Promise.resolve({
+          page: fakePageAt(
+            'https://api.test/items?page=2',
+            ['b'],
+            () => undefined,
+          ),
+        });
+      },
+    });
+
+    const seen: string[] = [];
+    for await (const page of iterable) seen.push(...page.items);
+
+    expect(receivedKeys).toEqual([nextLink]);
+    expect(seen).toEqual(['a', 'b']);
+  },
+);
+
+test('continuationToken is not treated as a URL when nextLink is absent (PAGE-34)', async () => {
+  const receivedKeys: string[] = [];
+  const iterable = paginateWithFetchers<string>({
+    first: () =>
+      Promise.resolve({
+        page: fakePageAt('https://api.test/items', ['a'], () => undefined),
+        continuationToken: 'opaque:token:not-a-url',
+      }),
+    next: key => {
+      receivedKeys.push(key);
+      return Promise.resolve({
+        page: fakePageAt('https://api.test/items', ['b'], () => undefined),
+      });
+    },
+  });
+
+  const seen: string[] = [];
+  for await (const page of iterable) seen.push(...page.items);
+
+  expect(receivedKeys).toEqual(['opaque:token:not-a-url']);
+  expect(seen).toEqual(['a', 'b']);
+});
+
+test('maxPages: 1 stops cleanly even when page 1 carries a cross-origin nextLink (PAGE-9)', async () => {
+  let nextCalls = 0;
+  let page1Closes = 0;
+  const iterable = paginateWithFetchers<string>({
+    first: () =>
+      Promise.resolve({
+        page: fakePageAt('https://api.test/items?page=1', ['a'], () => {
+          page1Closes += 1;
+        }),
+        nextLink: 'https://evil.test/p2',
+      }),
+    next: () => {
+      nextCalls += 1;
+      return Promise.resolve(undefined);
+    },
+    maxPages: 1,
+  });
+
+  const seen: string[] = [];
+  for await (const page of iterable) seen.push(...page.items);
+
+  expect(seen).toEqual(['a']);
+  expect(nextCalls).toBe(0);
+  expect(page1Closes).toBe(1);
+});
