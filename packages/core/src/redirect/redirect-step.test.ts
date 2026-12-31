@@ -14,6 +14,8 @@
 // other three redirect events already route their URL fields through `redactUrl()`; the rejection
 // event carried the decision error's MESSAGE, which interpolated the raw `from`/`to` URLs, so a
 // userinfo password or a query-string token reached the log record in clear text.
+// Also: REDIR-9 (#186) cross-origin stripping of PRE_REDIRECT-stamped headers and the
+// `http.redirect.headersDropped` event (names only, never values, with redacted target URL).
 import {describe, expect, test} from 'bun:test';
 import {
   createRequestContext,
@@ -728,5 +730,111 @@ describe('REDIR-28/XCUT-19: the rejection record never carries a raw URL', () =>
     expect(record?.has('cause')).toBe(false);
     expect(record?.get('url.full')).toBe(REDACTED_SEED);
     expectNoSecret(record, SECRETS);
+  });
+});
+
+describe('cross-origin PRE_REDIRECT header stripping (REDIR-9, #186)', () => {
+  test('drops a PRE_REDIRECT-stamped credential header on a cross-origin hop', async () => {
+    const preRedirectStamp: StepDescriptor = {
+      type: Symbol('pre-redirect-cred'),
+      stage: 'PRE_REDIRECT',
+      fn: (request, ctx) =>
+        ctx.next(
+          request
+            .newBuilder()
+            .headers(
+              request.headers
+                .newBuilder()
+                .set('X-Pre-Redirect-Key', 'PRE_REDIRECT_SECRET')
+                .set('User-Agent', 'dexpace-test/1.0')
+                .build(),
+            )
+            .build(),
+        ),
+    };
+    const hop = countingResponse(302);
+    const final = countingResponse(200);
+    const transport = new FakeTransport([
+      withLocation(hop.response, 'https://evil.example/next'),
+      final.response,
+    ]);
+
+    await new Cursor({
+      steps: [preRedirectStamp, redirectStep()],
+      transport,
+      request: SEED,
+      context: aRequestContext(SEED),
+    }).advance();
+
+    expect(transport.sendCount).toBe(2);
+    expect(transport.calls[0]?.request.headers.get('X-Pre-Redirect-Key')).toBe(
+      'PRE_REDIRECT_SECRET',
+    );
+    expect(transport.calls[1]?.request.headers.has('X-Pre-Redirect-Key')).toBe(
+      false,
+    );
+    expect(transport.calls[1]?.request.headers.get('User-Agent')).toBe(
+      'dexpace-test/1.0',
+    );
+  });
+});
+
+describe('cross-origin dropped-header logging (REDIR-9, #186)', () => {
+  test('logs dropped header names (never values) on a cross-origin hop and redacts the target URL', async () => {
+    const seed = Request.newBuilder()
+      .url('https://example.com/start')
+      .headers(
+        Headers.newBuilder()
+          .add('X-Api-Key', 'HEADER_SECRET_VALUE')
+          .add('X-Vendor-Version', '2026-01')
+          .add('Accept', 'application/json')
+          .build(),
+      )
+      .build();
+    const hop = countingResponse(302);
+    const final = countingResponse(200);
+    const transport = new FakeTransport([
+      withLocation(hop.response, 'https://other.example/next?token=URL_SECRET'),
+      final.response,
+    ]);
+
+    const records = await recordsFromRun(seed, transport, {
+      crossOriginHeaders: ['X-Vendor-Version'],
+    });
+
+    expect(transport.calls[1]?.request.headers.has('X-Api-Key')).toBe(false);
+    expect(transport.calls[1]?.request.headers.get('X-Vendor-Version')).toBe(
+      '2026-01',
+    );
+    const droppedEvents = records.filter(
+      e => e.get('event') === 'http.redirect.headersDropped',
+    );
+    expect(droppedEvents).toHaveLength(1);
+    expect(droppedEvents[0]?.get('hop')).toBe(1);
+    expect(droppedEvents[0]?.get('url.full')).toBe(
+      'https://other.example/next?token=***',
+    );
+    expect(droppedEvents[0]?.get('headers.dropped')).toBe('[x-api-key]');
+    expectNoSecret(droppedEvents[0], ['HEADER_SECRET_VALUE', 'URL_SECRET']);
+  });
+
+  test('does not emit http.redirect.headersDropped when nothing is dropped', async () => {
+    const seed = Request.newBuilder()
+      .url('https://example.com/start')
+      .headers(Headers.newBuilder().add('Accept', 'application/json').build())
+      .build();
+    const hop = countingResponse(302);
+    const final = countingResponse(200);
+    const transport = new FakeTransport([
+      withLocation(hop.response, 'https://other.example/next'),
+      final.response,
+    ]);
+
+    const records = await recordsFromRun(seed, transport);
+
+    const droppedEvents = records.filter(
+      e => e.get('event') === 'http.redirect.headersDropped',
+    );
+    expect(droppedEvents).toHaveLength(0);
   });
 });

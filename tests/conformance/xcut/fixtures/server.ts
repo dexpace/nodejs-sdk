@@ -38,6 +38,7 @@ function echo(req: IncomingMessage, res: ServerResponse, url: URL): void {
       authorization: req.headers.authorization ?? null,
       cookie: req.headers.cookie ?? null,
       proxyAuthorization: req.headers['proxy-authorization'] ?? null,
+      headers: req.headers,
     }),
   );
 }

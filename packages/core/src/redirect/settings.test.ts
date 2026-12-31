@@ -4,7 +4,8 @@
 // hop-cap gate is what makes it "disable following"), REDIR-26 (the allowed-method set is stored as an
 // immutable defensive COPY, so mutating the caller's collection afterwards cannot change policy),
 // REDIR-27 (the location header is configurable, defaulting to 'Location'), REDIR-20 (the predicate slot),
-// REDIR-3/4/5 (the default allowed-method set and the 303 opt-in default).
+// REDIR-3/4/5 (the default allowed-method set and the 303 opt-in default), and REDIR-9 (#186:
+// crossOriginHeaders normalization, validation, sensitive-header rejection, and defensive copy).
 import {describe, expect, test} from 'bun:test';
 import type {Method} from '../http/method.js';
 import {DEFAULT_ALLOWED_METHODS} from './codes.js';
@@ -101,5 +102,59 @@ describe('immutability', () => {
 
   test('DEFAULT_REDIRECT_SETTINGS is frozen', () => {
     expect(Object.isFrozen(DEFAULT_REDIRECT_SETTINGS)).toBe(true);
+  });
+});
+
+describe('crossOriginHeaders (REDIR-9, #186)', () => {
+  test('is undefined by default', () => {
+    expect(DEFAULT_REDIRECT_SETTINGS.crossOriginHeaders).toBeUndefined();
+    expect(redirectSettings().crossOriginHeaders).toBeUndefined();
+  });
+
+  test('trims, lower-cases, deduplicates, freezes, and defensively copies (REDIR-26)', () => {
+    const caller = [
+      '  X-GitHub-Api-Version  ',
+      'X-Tenant-Id',
+      'x-github-api-version',
+    ];
+    const settings = redirectSettings({crossOriginHeaders: caller});
+    caller.push('X-Mutated');
+    expect(settings.crossOriginHeaders).toEqual([
+      'x-github-api-version',
+      'x-tenant-id',
+    ]);
+    expect(Object.isFrozen(settings.crossOriginHeaders)).toBe(true);
+  });
+
+  test('accepts an empty list and freezes its copy', () => {
+    const settings = redirectSettings({crossOriginHeaders: []});
+    expect(settings.crossOriginHeaders).toEqual([]);
+    expect(Object.isFrozen(settings.crossOriginHeaders)).toBe(true);
+  });
+
+  test('rejects blank or malformed header names', () => {
+    expect(() => redirectSettings({crossOriginHeaders: ['']})).toThrow();
+    expect(() => redirectSettings({crossOriginHeaders: ['   ']})).toThrow();
+    expect(() =>
+      redirectSettings({crossOriginHeaders: ['X-Bad\u0000Name']}),
+    ).toThrow();
+    expect(() =>
+      redirectSettings({crossOriginHeaders: ['X-Bad\u00e1Name']}),
+    ).toThrow();
+  });
+
+  test('rejects sensitive authentication headers and the internal marker', () => {
+    for (const forbidden of [
+      'Authorization',
+      'authorization',
+      '  Cookie  ',
+      'Proxy-Authorization',
+      'proxy-authorization',
+      'x-dexpace-internal-redirect-cross-origin',
+    ]) {
+      expect(() =>
+        redirectSettings({crossOriginHeaders: [forbidden]}),
+      ).toThrow();
+    }
   });
 });

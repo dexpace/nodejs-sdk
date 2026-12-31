@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // tests/conformance/xcut/security-by-default.conformance.test.ts
 // Exercises: XCUT-17 (redirect credential hygiene -- Authorization stripped before EVERY re-issue,
-// origin-scoped credentials additionally stripped cross-origin), XCUT-16 (no credential is ever
-// stamped over a non-HTTPS transport, and the refusal lands BEFORE any token fetch).
+// origin-scoped credentials and non-safe headers stripped cross-origin under REDIR-9/#186 allow-list),
+// XCUT-16 (no credential is ever stamped over a non-HTTPS transport, and the refusal lands BEFORE any
+// token fetch).
 // Exercises: XCUT-19 (default-deny log redaction, clause (a) userinfo and clause (b) query values) on
 // the rejected-redirect path, with OBS-11, OBS-12 and REDIR-28 as the requirements it lands under.
 //
@@ -120,6 +121,72 @@ describe('XCUT-17: origin-scoped credentials are additionally stripped cross-ori
     // Judged against the seed origin, not the previous hop -- the two servers are genuinely
     // different origins (different ports), not one origin under two names.
     expect(echoed.cookie).toBeNull();
+  });
+});
+
+describe('REDIR-9 (#186): cross-origin redirects forward only known-safe headers', () => {
+  test('drops non-standard credential headers cross-origin while keeping safe headers', async () => {
+    const pipeline = buildComposedPipeline();
+    try {
+      const response = await pipeline.runtime.send(
+        Request.newBuilder()
+          .url(`${server.url}/redirect-cross-origin`)
+          .headers(
+            Headers.newBuilder()
+              .set('Accept', 'application/json')
+              .set('User-Agent', 'dexpace-conformance/1.0')
+              .set('X-Request-Id', 'req-42')
+              .set('X-Api-Key', 'secret-api-key')
+              .set('Api-Key', 'secret-key-2')
+              .set('X-Auth-Token', 'secret-auth-token')
+              .set('X-Functions-Key', 'secret-fn-key')
+              .build(),
+          )
+          .build(),
+      );
+      const body = JSON.parse(await response.text()) as {
+        headers: Record<string, string | undefined>;
+      };
+      await response.close();
+
+      expect(body.headers.accept).toBe('application/json');
+      expect(body.headers['user-agent']).toBe('dexpace-conformance/1.0');
+      expect(body.headers['x-request-id']).toBe('req-42');
+      expect(body.headers['x-api-key']).toBeUndefined();
+      expect(body.headers['api-key']).toBeUndefined();
+      expect(body.headers['x-auth-token']).toBeUndefined();
+      expect(body.headers['x-functions-key']).toBeUndefined();
+    } finally {
+      await pipeline.close();
+    }
+  });
+
+  test('forwards caller-listed crossOriginHeaders while still dropping unlisted credentials', async () => {
+    const pipeline = buildComposedPipeline({
+      redirect: {crossOriginHeaders: ['X-Vendor-Version']},
+    });
+    try {
+      const response = await pipeline.runtime.send(
+        Request.newBuilder()
+          .url(`${server.url}/redirect-cross-origin`)
+          .headers(
+            Headers.newBuilder()
+              .set('X-Vendor-Version', '2026-12')
+              .set('X-Api-Key', 'secret-api-key')
+              .build(),
+          )
+          .build(),
+      );
+      const body = JSON.parse(await response.text()) as {
+        headers: Record<string, string | undefined>;
+      };
+      await response.close();
+
+      expect(body.headers['x-vendor-version']).toBe('2026-12');
+      expect(body.headers['x-api-key']).toBeUndefined();
+    } finally {
+      await pipeline.close();
+    }
   });
 });
 

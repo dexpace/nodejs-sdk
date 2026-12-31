@@ -12,12 +12,14 @@
 // already-percent-encoded path/query), REDIR-18/REDIR-19 (malformed, unsupported-scheme, and
 // missing/empty Location all return-current without throwing), REDIR-16 (loop detection), REDIR-17 (the
 // hop cap, including maxHops: 0), REDIR-15 (the per-hop HTTPS-to-HTTP guard), REDIR-6 (the body
-// replayability gate; 303 exempt), REDIR-7 (Authorization always stripped), REDIR-9/REDIR-10 (Cookie and
-// Proxy-Authorization stripped only cross-origin), REDIR-11 (the marker set only on a cross-origin hop),
-// REDIR-5 (the 303 GET rebuild drops the body and every Content-* header), REDIR-3/REDIR-4 (a followed
-// method-preserving redirect keeps the original method), and REDIR-3's eligibility reference point -- the
-// CURRENT hop's method rather than the spec's literal "original request method", recorded as a deliberate
-// reading in docs/deviations.md under "Deviations recorded outside a phase" (2026-09-04, audit #67 / #69).
+// replayability gate; 303 exempt), REDIR-7 (Authorization always stripped), REDIR-9/REDIR-10 (same-origin
+// retains Cookie, Proxy-Authorization, and custom headers; cross-origin forwards only the known-safe
+// allow-list plus caller-configured crossOriginHeaders and reports dropped header names -- #186 deviation
+// recorded in docs/deviations.md), REDIR-11 (the marker set only on a cross-origin hop), REDIR-5 (the
+// 303 GET rebuild drops the body and every Content-* header), REDIR-3/REDIR-4 (a followed method-preserving
+// redirect keeps the original method), and REDIR-3's eligibility reference point -- the CURRENT hop's
+// method rather than the spec's literal "original request method", recorded as a deliberate reading in
+// docs/deviations.md under "Deviations recorded outside a phase" (2026-09-04, audit #67 / #69).
 import {describe, expect, test} from 'bun:test';
 import fc from 'fast-check';
 import type {Body} from '../body/body.js';
@@ -961,5 +963,253 @@ describe('the followed request carries the body instance itself', () => {
     expect(decision.kind).toBe('follow');
     if (decision.kind === 'follow')
       expect(decision.nextRequest.body).toBe(body);
+  });
+});
+
+describe('cross-origin known-safe header allow-list (REDIR-9, #186)', () => {
+  test('drops non-standard credential headers on cross-origin 301/302/307/308 hops', () => {
+    const credentialHeaders = [
+      ['X-Api-Key', 'secret-api-key'],
+      ['Api-Key', 'secret-apikey'],
+      ['X-Auth-Token', 'secret-auth-token'],
+      ['X-Functions-Key', 'secret-fn-key'],
+      ['X-Session-Token', 'secret-session'],
+      ['X-Access-Token', 'secret-access'],
+      ['X-Amz-Security-Token', 'secret-aws'],
+      ['X-Goog-Api-Key', 'secret-goog'],
+      ['Ocp-Apim-Subscription-Key', 'secret-azure'],
+      ['X-Custom', 'custom-val'],
+    ] as const;
+
+    for (const status of [301, 302, 307, 308]) {
+      let hb = Headers.newBuilder().add('Accept', 'application/json');
+      for (const [name, value] of credentialHeaders) hb = hb.add(name, value);
+      const isPost = status === 307 || status === 308;
+      const request = aRequest({
+        method: isPost ? 'POST' : 'GET',
+        url: 'https://example.com/a',
+        headers: hb.build(),
+        ...(isPost ? {body: stringBody('payload')} : {}),
+      });
+      const decision = decide(
+        aResponse(status, 'https://evil.example/b'),
+        contextFor(request),
+        redirectSettings({
+          allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+        }),
+      );
+      expect(decision.kind).toBe('follow');
+      if (decision.kind === 'follow') {
+        expect(decision.nextRequest.headers.get('Accept')).toBe(
+          'application/json',
+        );
+        for (const [name] of credentialHeaders) {
+          expect(decision.nextRequest.headers.has(name)).toBe(false);
+        }
+        expect(decision.droppedHeaders).toEqual(
+          credentialHeaders.map(([name]) => name.toLowerCase()),
+        );
+        expect(Object.isFrozen(decision.droppedHeaders)).toBe(true);
+      }
+    }
+  });
+
+  test('same-origin hops still retain custom headers while stripping Authorization', () => {
+    const headers = Headers.newBuilder()
+      .add('Authorization', 'Bearer tok')
+      .add('X-Api-Key', 'secret')
+      .add('X-Custom', 'val')
+      .build();
+    const decision = decide(
+      aResponse(302, 'https://example.com/b'),
+      contextFor(aRequest({url: 'https://example.com/a', headers})),
+      redirectSettings(),
+    );
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.nextRequest.headers.has('Authorization')).toBe(false);
+      expect(decision.nextRequest.headers.get('X-Api-Key')).toBe('secret');
+      expect(decision.nextRequest.headers.get('X-Custom')).toBe('val');
+      expect(decision.droppedHeaders).toEqual([]);
+    }
+  });
+});
+
+describe('cross-origin standard safe headers preserved (REDIR-9, #186)', () => {
+  test('keeps every known-safe standard header across origins with casing and values preserved', () => {
+    const safePairs: readonly (readonly [string, string])[] = [
+      ['Accept', 'application/json'],
+      ['Accept-Encoding', 'gzip'],
+      ['Accept-Language', 'en-US'],
+      ['Cache-Control', 'no-cache'],
+      ['Content-Encoding', 'gzip'],
+      ['Content-Language', 'en'],
+      ['Content-Length', '5'],
+      ['Content-Type', 'application/json'],
+      ['If-Match', '"etag-1"'],
+      ['If-Modified-Since', 'Wed, 21 Oct 2015 07:28:00 GMT'],
+      ['If-None-Match', '"etag-2"'],
+      ['If-Range', '"etag-3"'],
+      ['If-Unmodified-Since', 'Wed, 21 Oct 2015 07:28:00 GMT'],
+      ['Pragma', 'no-cache'],
+      ['Range', 'bytes=0-99'],
+      [
+        'Traceparent',
+        '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+      ],
+      ['Tracestate', 'congo=t61rcWkgMzE'],
+      ['User-Agent', 'dexpace-sdk/1.0'],
+      ['X-Request-Id', 'req-123'],
+    ];
+    let hb = Headers.newBuilder();
+    for (const [name, value] of safePairs) hb = hb.add(name, value);
+    hb = hb.add('Accept', 'text/plain');
+
+    const decision = decide(
+      aResponse(307, 'https://other.example/b'),
+      contextFor(aRequest({url: 'https://example.com/a', headers: hb.build()})),
+      redirectSettings(),
+    );
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      for (const [name, value] of safePairs) {
+        expect(decision.nextRequest.headers.get(name)).toBe(value);
+      }
+      expect(decision.nextRequest.headers.getAll('Accept')).toEqual([
+        'application/json',
+        'text/plain',
+      ]);
+      expect(decision.droppedHeaders).toEqual([]);
+      expect(decision.nextRequest.headers.has(CROSS_ORIGIN_MARKER_HEADER)).toBe(
+        true,
+      );
+    }
+  });
+});
+
+describe('cross-origin allow-list extensions and defense-in-depth (#186)', () => {
+  test('crossOriginHeaders allows opted-in vendor headers case-insensitively while dropping others', () => {
+    const headers = Headers.newBuilder()
+      .add('X-GitHub-Api-Version', '2022-11-28')
+      .add('x-tenant-id', 't-42')
+      .add('X-Api-Key', 'secret')
+      .build();
+    const decision = decide(
+      aResponse(302, 'https://other.example/b'),
+      contextFor(aRequest({url: 'https://example.com/a', headers})),
+      redirectSettings({
+        crossOriginHeaders: ['x-github-api-version', 'X-Tenant-Id'],
+      }),
+    );
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.nextRequest.headers.get('X-GitHub-Api-Version')).toBe(
+        '2022-11-28',
+      );
+      expect(decision.nextRequest.headers.get('X-Tenant-Id')).toBe('t-42');
+      expect(decision.nextRequest.headers.has('X-Api-Key')).toBe(false);
+      expect(decision.droppedHeaders).toEqual(['x-api-key']);
+    }
+  });
+
+  test('sensitive auth headers are still stripped even if settings bypass redirectSettings()', () => {
+    const headers = Headers.newBuilder()
+      .add('Authorization', 'Bearer tok')
+      .add('Cookie', 'sid=1')
+      .add('Proxy-Authorization', 'Basic x')
+      .add('X-Allowed', 'ok')
+      .build();
+    const rawSettings = {
+      ...redirectSettings(),
+      crossOriginHeaders: [
+        'Authorization',
+        'Cookie',
+        'Proxy-Authorization',
+        'X-Allowed',
+      ],
+    };
+    const decision = decide(
+      aResponse(302, 'https://evil.example/b'),
+      contextFor(aRequest({url: 'https://example.com/a', headers})),
+      rawSettings,
+    );
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.nextRequest.headers.has('Authorization')).toBe(false);
+      expect(decision.nextRequest.headers.has('Cookie')).toBe(false);
+      expect(decision.nextRequest.headers.has('Proxy-Authorization')).toBe(
+        false,
+      );
+      expect(decision.nextRequest.headers.get('X-Allowed')).toBe('ok');
+      expect(decision.droppedHeaders).toEqual([
+        'authorization',
+        'cookie',
+        'proxy-authorization',
+      ]);
+    }
+  });
+});
+
+describe('cross-origin 303 Content-* stripping and marker hygiene (#186)', () => {
+  test('cross-origin 303 still strips all Content-* headers even when safe or opted in', () => {
+    const headers = Headers.newBuilder()
+      .add('Content-Type', 'application/json')
+      .add('Content-Length', '4')
+      .add('Content-Custom', 'custom')
+      .add('Accept', 'application/json')
+      .add('X-Api-Key', 'secret')
+      .build();
+    const decision = decide(
+      aResponse(303, 'https://evil.example/b'),
+      contextFor(
+        aRequest({
+          method: 'POST',
+          url: 'https://example.com/a',
+          headers,
+          body: stringBody('body'),
+        }),
+      ),
+      redirectSettings({
+        allow303: true,
+        crossOriginHeaders: ['Content-Custom'],
+      }),
+    );
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.nextRequest.method).toBe('GET');
+      expect(decision.nextRequest.body).toBeUndefined();
+      expect(decision.nextRequest.headers.has('Content-Type')).toBe(false);
+      expect(decision.nextRequest.headers.has('Content-Length')).toBe(false);
+      expect(decision.nextRequest.headers.has('Content-Custom')).toBe(false);
+      expect(decision.nextRequest.headers.has('X-Api-Key')).toBe(false);
+      expect(decision.nextRequest.headers.get('Accept')).toBe(
+        'application/json',
+      );
+      expect(decision.nextRequest.headers.has(CROSS_ORIGIN_MARKER_HEADER)).toBe(
+        true,
+      );
+      expect(decision.droppedHeaders).toEqual(['x-api-key']);
+    }
+  });
+
+  test('the internal cross-origin marker is never reported in droppedHeaders', () => {
+    const headers = Headers.newBuilder()
+      .add(CROSS_ORIGIN_MARKER_HEADER, '1')
+      .add('Accept', 'application/json')
+      .build();
+    const decision = decide(
+      aResponse(302, 'https://evil.example/step2'),
+      contextFor(aRequest({url: 'https://evil.example/step1', headers}), {
+        seedOrigin: originOf(new URL('https://example.com/start')),
+      }),
+      redirectSettings(),
+    );
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.droppedHeaders).toEqual([]);
+      expect(
+        decision.nextRequest.headers.getAll(CROSS_ORIGIN_MARKER_HEADER),
+      ).toEqual(['1']);
+    }
   });
 });

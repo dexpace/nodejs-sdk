@@ -9,6 +9,8 @@ import fc from 'fast-check';
 import {Headers} from '../http/headers.js';
 import {
   CROSS_ORIGIN_MARKER_HEADER,
+  NEVER_FORWARD_CROSS_ORIGIN,
+  SAFE_CROSS_ORIGIN_HEADERS,
   clearCrossOriginMarker,
   hasCrossOriginMarker,
   isCrossOrigin,
@@ -108,5 +110,18 @@ describe('the cross-origin marker', () => {
 
   test('hasCrossOriginMarker is false when never set', () => {
     expect(hasCrossOriginMarker(Headers.newBuilder().build())).toBe(false);
+  });
+});
+
+describe('SAFE_CROSS_ORIGIN_HEADERS and NEVER_FORWARD_CROSS_ORIGIN (REDIR-9, #186)', () => {
+  test('all entries are trimmed lower-case and the two sets are disjoint', () => {
+    for (const name of SAFE_CROSS_ORIGIN_HEADERS) {
+      expect(name).toBe(name.trim().toLowerCase());
+      expect(NEVER_FORWARD_CROSS_ORIGIN.has(name)).toBe(false);
+    }
+    for (const name of NEVER_FORWARD_CROSS_ORIGIN) {
+      expect(name).toBe(name.trim().toLowerCase());
+      expect(SAFE_CROSS_ORIGIN_HEADERS.has(name)).toBe(false);
+    }
   });
 });

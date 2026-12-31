@@ -5,6 +5,7 @@ import type {Method} from '../http/method.js';
 import type {Response} from '../http/response.js';
 import {invariant} from '../invariant.js';
 import {DEFAULT_ALLOWED_METHODS} from './codes.js';
+import {NEVER_FORWARD_CROSS_ORIGIN} from './cross-origin.js';
 
 /**
  * REDIR-20's read-only condition snapshot. Allocated for EVERY recognized 3xx -- including one carrying
@@ -58,6 +59,20 @@ export interface RedirectSettings {
   readonly locationHeader: string;
   /** REDIR-20: replaces the built-in code/method eligibility decision when present. */
   readonly predicate?: RedirectPredicate | undefined;
+  /**
+   * Additional header names permitted to cross origin boundaries on redirect re-issues, matched
+   * case-insensitively. Extends the built-in known-safe allow-list (`accept`, `accept-encoding`,
+   * `accept-language`, `cache-control`, `content-encoding`, `content-language`, `content-length`,
+   * `content-type`, `if-match`, `if-modified-since`, `if-none-match`, `if-range`,
+   * `if-unmodified-since`, `pragma`, `range`, `traceparent`, `tracestate`, `user-agent`,
+   * `x-request-id`).
+   *
+   * Entries are validated, trimmed, lower-cased, deduplicated, and stored as a frozen defensive
+   * copy (REDIR-26). Sensitive authentication headers (`authorization`, `cookie`,
+   * `proxy-authorization`) and the internal cross-origin marker are rejected and can never be
+   * forwarded across origins.
+   */
+  readonly crossOriginHeaders?: readonly string[] | undefined;
 }
 
 /**
@@ -72,6 +87,28 @@ export const DEFAULT_REDIRECT_SETTINGS: RedirectSettings = Object.freeze({
   allowSchemeDowngrade: false,
   locationHeader: 'Location',
 });
+
+/** Validates, normalizes, deduplicates, and freezes caller-supplied cross-origin header names. */
+function normalizeCrossOriginHeaders(
+  raw: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const trimmed = entry.trim();
+    invariant(
+      trimmed.length > 0 && !hasForbiddenNameByte(trimmed),
+      `redirect crossOriginHeaders entries must be valid header names, got '${entry}'`,
+    );
+    const lower = trimmed.toLowerCase();
+    invariant(
+      !NEVER_FORWARD_CROSS_ORIGIN.has(lower),
+      `redirect crossOriginHeaders must not include sensitive or internal header '${trimmed}'`,
+    );
+    seen.add(lower);
+  }
+  return Object.freeze([...seen]);
+}
 
 /**
  * Builds validated, frozen redirect settings.
@@ -90,8 +127,9 @@ export const DEFAULT_REDIRECT_SETTINGS: RedirectSettings = Object.freeze({
  *
  * @param overrides - the fields to change; everything else takes the spec default.
  * @returns frozen, validated settings.
- * @throws InvariantViolation for a `maxHops` that is not a non-negative integer, or a `locationHeader`
- *   that is blank or carries a byte the header-name grammar forbids.
+ * @throws InvariantViolation for a `maxHops` that is not a non-negative integer, a `locationHeader`
+ *   that is blank or carries a byte the header-name grammar forbids, or a `crossOriginHeaders`
+ *   entry that is malformed or names a sensitive authentication header or internal marker.
  *
  * @internal
  */
@@ -113,9 +151,13 @@ export function redirectSettings(
     locationHeader.length > 0 && !hasForbiddenNameByte(locationHeader),
     `redirect locationHeader must be a valid header name, got '${merged.locationHeader}'`,
   );
+  const crossOriginHeaders = normalizeCrossOriginHeaders(
+    merged.crossOriginHeaders,
+  );
   return Object.freeze({
     ...merged,
     locationHeader,
     allowedMethods: new Set(merged.allowedMethods),
+    crossOriginHeaders,
   });
 }
