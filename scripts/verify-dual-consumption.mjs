@@ -6,6 +6,7 @@
 // Phase 6a, when `@dexpace/codec-json` became the workspace's second package -- a check hard-coded
 // to one package silently stops covering the workspace the moment it grows.
 import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
 import {
   absent,
   Headers,
@@ -16,6 +17,8 @@ import {
   serdeBody,
   sseStreamFrom,
   Status,
+  TransportFailureError,
+  TRISTATE_BRAND,
 } from '@dexpace/core';
 import {jsonSerde} from '@dexpace/codec-json';
 
@@ -149,6 +152,84 @@ assert.deepEqual(events[0].data, ['hello']);
 assert.equal(typeof typedSse$, 'function');
 assert.equal(typeof pageItems$, 'function');
 assert.equal(typeof pages$, 'function');
+
+// Exercise CommonJS resolution through each package's `"default"` export condition (#137).
+// `require.resolve()` runs on every Node version including the `>=20.3` floor; synchronous
+// `require(esm)` runs whenever the runtime supports it (`process.features?.require_module`,
+// Node >= 20.19 / >= 22.12) and verifies zero dual-package duplication against the ESM graph.
+const publishablePackages = [
+  '@dexpace/core',
+  '@dexpace/codec-json',
+  '@dexpace/logging-pino',
+  '@dexpace/logging-debug',
+  '@dexpace/body-file',
+  '@dexpace/transport-shared',
+  '@dexpace/transport-fetch',
+  '@dexpace/transport-undici',
+  '@dexpace/rx',
+];
+const cjsRequire = createRequire(import.meta.url);
+for (const pkg of publishablePackages) {
+  const resolved = cjsRequire.resolve(pkg);
+  assert.ok(
+    resolved.endsWith('/dist/index.js') ||
+      resolved.endsWith('\\dist\\index.js'),
+    `${pkg} must resolve to dist/index.js through its "default" export condition, got: ${resolved}`,
+  );
+}
+if (process.features?.require_module) {
+  for (const pkg of publishablePackages) {
+    const reqMod = cjsRequire(pkg);
+    const esmMod = await import(pkg);
+    assert.strictEqual(
+      reqMod,
+      esmMod,
+      `require('${pkg}') must return the same module instance as import('${pkg}')`,
+    );
+  }
+  const reqCore = cjsRequire('@dexpace/core');
+  assert.strictEqual(reqCore.Request, Request);
+  assert.strictEqual(reqCore.Response, Response);
+  assert.strictEqual(reqCore.Status, Status);
+  assert.strictEqual(reqCore.Headers, Headers);
+  assert.strictEqual(reqCore.TransportFailureError, TransportFailureError);
+  assert.strictEqual(reqCore.TRISTATE_BRAND, TRISTATE_BRAND);
+  assert.strictEqual(cjsRequire('@dexpace/codec-json').jsonSerde, jsonSerde);
+  assert.strictEqual(
+    cjsRequire('@dexpace/logging-pino').createPinoLogger,
+    createPinoLogger,
+  );
+  assert.strictEqual(
+    cjsRequire('@dexpace/logging-debug').createDebugLogger,
+    createDebugLogger,
+  );
+  assert.strictEqual(cjsRequire('@dexpace/body-file').fileBody, fileBody);
+  assert.strictEqual(
+    cjsRequire('@dexpace/transport-shared').mapOutboundHeaders,
+    mapOutboundHeaders,
+  );
+  assert.strictEqual(
+    cjsRequire('@dexpace/transport-shared').degradeInboundHeaders,
+    degradeInboundHeaders,
+  );
+  assert.strictEqual(
+    cjsRequire('@dexpace/transport-fetch').fetchTransport,
+    fetchTransport,
+  );
+  assert.strictEqual(
+    cjsRequire('@dexpace/transport-undici').undiciTransport,
+    undiciTransport,
+  );
+  assert.strictEqual(cjsRequire('@dexpace/rx').sseEvents$, sseEvents$);
+} else {
+  for (const pkg of publishablePackages) {
+    assert.throws(
+      () => cjsRequire(pkg),
+      {code: 'ERR_REQUIRE_ESM'},
+      `${pkg} must fail with ERR_REQUIRE_ESM (not ERR_PACKAGE_PATH_NOT_EXPORTED) when require(esm) is unavailable`,
+    );
+  }
+}
 
 console.log(
   'dual-consumption check passed: plain Node import resolved and executed all packages in workspace',
