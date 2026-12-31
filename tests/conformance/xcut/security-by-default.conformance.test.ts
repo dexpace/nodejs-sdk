@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // tests/conformance/xcut/security-by-default.conformance.test.ts
 // Exercises: XCUT-17 (redirect credential hygiene -- Authorization stripped before EVERY re-issue,
-// origin-scoped credentials additionally stripped cross-origin), XCUT-16 (no credential is ever
-// stamped over a non-HTTPS transport, and the refusal lands BEFORE any token fetch).
+// origin-scoped credentials additionally stripped cross-origin, and request bodies never re-sent
+// across origins on body-preserving redirects per REDIR-8/REDIR-9, issue #190), XCUT-16 (no
+// credential is ever stamped over a non-HTTPS transport, and the refusal lands BEFORE any token fetch).
 // Exercises: XCUT-19 (default-deny log redaction, clause (a) userinfo and clause (b) query values) on
 // the rejected-redirect path, with OBS-11, OBS-12 and REDIR-28 as the requirements it lands under.
 //
@@ -39,6 +40,7 @@ import {
   Request,
   setGlobalLogger,
   streamBody,
+  stringBody,
   type AuthStepSettings,
   type Method,
   Response,
@@ -120,6 +122,102 @@ describe('XCUT-17: origin-scoped credentials are additionally stripped cross-ori
     // Judged against the seed origin, not the previous hop -- the two servers are genuinely
     // different origins (different ports), not one origin under two names.
     expect(echoed.cookie).toBeNull();
+  });
+});
+
+describe('XCUT-17 / REDIR-9: a request body is never sent across origins on a redirect', () => {
+  const postRedirect = {
+    redirect: {allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST'])},
+  };
+
+  test('cross-origin 307 and 308 with a body return unfollowed and open without contacting the foreign host', async () => {
+    for (const status of [307, 308]) {
+      const pipeline = buildComposedPipeline(postRedirect);
+      try {
+        const response = await pipeline.runtime.send(
+          Request.newBuilder()
+            .method('POST')
+            .url(`${server.url}/redirect-cross-origin?status=${String(status)}`)
+            .body(stringBody('client_id=app&client_secret=TOP_SECRET'))
+            .build(),
+        );
+        expect(response.status.code).toBe(status);
+        expect(pipeline.dispatches()).toBe(1);
+        expect(await response.text()).toBe(`redirect ${String(status)}`);
+        await response.close();
+      } finally {
+        await pipeline.close();
+      }
+    }
+  });
+
+  test('same-origin 307 with a body still follows with the body intact', async () => {
+    const pipeline = buildComposedPipeline(postRedirect);
+    try {
+      const response = await pipeline.runtime.send(
+        Request.newBuilder()
+          .method('POST')
+          .url(`${server.url}/redirect-same-origin?status=307`)
+          .body(stringBody('client_id=app&client_secret=TOP_SECRET'))
+          .build(),
+      );
+      expect(response.status.code).toBe(200);
+      expect(pipeline.dispatches()).toBe(2);
+      const echoed = JSON.parse(await response.text()) as {
+        method: string | null;
+        body: string;
+      };
+      expect(echoed.method).toBe('POST');
+      expect(echoed.body).toBe('client_id=app&client_secret=TOP_SECRET');
+      await response.close();
+    } finally {
+      await pipeline.close();
+    }
+  });
+});
+
+describe('XCUT-17 / REDIR-9: bodyless and 303 cross-origin redirects still follow', () => {
+  test('cross-origin 303 with a body still follows as a bodyless GET', async () => {
+    const pipeline = buildComposedPipeline({redirect: {allow303: true}});
+    try {
+      const response = await pipeline.runtime.send(
+        Request.newBuilder()
+          .method('POST')
+          .url(`${server.url}/redirect-cross-origin?status=303`)
+          .body(stringBody('client_secret=TOP_SECRET'))
+          .build(),
+      );
+      expect(response.status.code).toBe(200);
+      expect(pipeline.dispatches()).toBe(2);
+      const echoed = JSON.parse(await response.text()) as {
+        method: string | null;
+        body: string;
+      };
+      expect(echoed.method).toBe('GET');
+      expect(echoed.body).toBe('');
+      await response.close();
+    } finally {
+      await pipeline.close();
+    }
+  });
+
+  test('cross-origin 307 on POST with no body still follows', async () => {
+    const pipeline = buildComposedPipeline({
+      redirect: {allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST'])},
+    });
+    try {
+      const response = await pipeline.runtime.send(
+        Request.newBuilder()
+          .method('POST')
+          .url(`${server.url}/redirect-cross-origin?status=307`)
+          .build(),
+      );
+      expect(response.status.code).toBe(200);
+      expect(pipeline.dispatches()).toBe(2);
+      await response.close();
+    } finally {
+      await pipeline.close();
+    }
   });
 });
 

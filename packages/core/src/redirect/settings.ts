@@ -25,8 +25,9 @@ export interface RedirectCondition {
 
 /**
  * REDIR-20: fully overrides the built-in code/method eligibility decision. It does NOT override the
- * wire-safety mechanics that follow it -- credential stripping, the downgrade guard, body replayability,
- * loop and hop-cap detection -- see `decide.ts`'s note on the scope of that override.
+ * wire-safety mechanics that follow it -- credential stripping, the downgrade guard, cross-origin body
+ * refusal, body replayability, loop and hop-cap detection -- see `decide.ts`'s note on the scope of
+ * that override.
  *
  * @public
  */
