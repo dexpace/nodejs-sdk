@@ -13,7 +13,9 @@
 // Exercises: TRANSPORT-1 (redirects not followed), TRANSPORT-4/20 (timeout and no-response classification),
 // TRANSPORT-20 with RETRY-2 (an unsupported URL scheme is a permanent misconfiguration outside the IoError
 // tree -- Node and Bun report it with entirely different error shapes),
-// TRANSPORT-17 (a single-use body written once, its bytes on the wire), TRANSPORT-24 (vendor status codes),
+// TRANSPORT-17 (a single-use body written once, its bytes on the wire), TRANSPORT-19 (an upload
+// answered early releases file handles and unwinds its streaming producer whether the response is
+// read, closed unread, or body-less), TRANSPORT-24 (vendor status codes),
 // TRANSPORT-11/12 (a header the native layer refuses is dropped, not a failed send -- Node's undici-backed
 // `fetch` rejects three names Bun's forwards),
 // TRANSPORT-28/BODY-11 (a real fileBody() over the wire, whole and ranged), BODY-13 (a truncate-after-stat
@@ -27,7 +29,14 @@
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {after, before, describe, it} from 'node:test';
-import {mkdtemp, rm, truncate, writeFile} from 'node:fs/promises';
+import {
+  mkdtemp,
+  readdir,
+  readlink,
+  rm,
+  truncate,
+  writeFile,
+} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
@@ -41,6 +50,8 @@ const SLOW_RESPONSE_MS = 5_000;
 
 let server;
 let origin;
+let earlyServer;
+let earlyOrigin;
 
 /** A genuinely single-use body: `replayable: false` forces the streaming request-body path on both transports. */
 function countingBody(counter) {
@@ -77,6 +88,80 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 /** `/fixed-length`'s payload; its length is what the HEAD response advertises and never delivers. */
 const FIXED_LENGTH_BODY = 'seventeen-bytes!!';
+
+const EARLY_UPLOAD_CHUNKS = 20_000;
+const EARLY_UPLOAD_CHUNK_BYTES = 4_096;
+
+/** Counts open descriptors in `/proc/self/fd` currently pointing at `targetPath` (Linux only). */
+async function countOpenFdsFor(targetPath) {
+  const entries = await readdir('/proc/self/fd');
+  let open = 0;
+  for (const entry of entries) {
+    try {
+      const link = await readlink(`/proc/self/fd/${entry}`);
+      if (link === targetPath) open += 1;
+    } catch {
+      // Descriptor closed concurrently between readdir and readlink.
+    }
+  }
+  return open;
+}
+
+/**
+ * Waits briefly for libuv's async `fs.close(fd)` callbacks from `ReadStream.destroy()` to finish
+ * before returning the remaining open FD count for `targetPath`.
+ */
+async function settleOpenFdsFor(targetPath) {
+  const deadline = Date.now() + 500;
+  let open = await countOpenFdsFor(targetPath);
+  while (open > 0 && Date.now() < deadline) {
+    await new Promise(resolve => {
+      setTimeout(resolve, 10);
+    });
+    open = await countOpenFdsFor(targetPath);
+  }
+  return open;
+}
+
+/** A large multi-chunk streaming body for verifying early-response producer teardown (TRANSPORT-19). */
+function trackedLargeStreamingBody() {
+  let written = 0;
+  let aborted = false;
+  let unwound = false;
+  let markSettled;
+  const settled = new Promise(resolve => {
+    markSettled = resolve;
+  });
+  const chunk = new Uint8Array(EARLY_UPLOAD_CHUNK_BYTES);
+  const body = {
+    kind: 'stream',
+    mediaType: 'application/octet-stream',
+    contentLength: -1,
+    replayable: false,
+    async writeTo(sink) {
+      const writer = sink.getWriter();
+      try {
+        for (let index = 0; index < EARLY_UPLOAD_CHUNKS; index += 1) {
+          await writer.write(chunk);
+          written += 1;
+        }
+        await writer.close();
+      } catch {
+        aborted = true;
+      } finally {
+        unwound = true;
+        markSettled();
+      }
+    },
+  };
+  return {
+    body,
+    settled,
+    written: () => written,
+    aborted: () => aborted,
+    unwound: () => unwound,
+  };
+}
 
 // Every hook and test lives inside this suite rather than at the file root, and that is
 // load-bearing on the declared floor. Under Node 20.3.0 -- `engines.node`, and the floor leg of
@@ -139,13 +224,39 @@ describe('the transport adapters on the Node runtime', () => {
       server.listen(0, '127.0.0.1', resolve);
     });
     origin = `http://127.0.0.1:${server.address().port}`;
+
+    // Dedicated origin for early-response tests that answer without draining the request body.
+    // Deliberately omits `connection: close`: calling `socket.end()` immediately while the client
+    // is still writing initial request-body chunks triggers a loopback TCP RST (`write EPIPE`) race
+    // before the client reads the 413 headers. Both Node transports close the socket themselves on
+    // an early response, and `after()` calls `closeAllConnections()` for any remainder.
+    earlyServer = createServer((req, res) => {
+      const {pathname} = new URL(req.url ?? '/', 'http://localhost');
+      if (pathname === '/early-204') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(413, {'content-type': 'text/plain'});
+      res.end('too large');
+    });
+    await new Promise(resolve => {
+      earlyServer.listen(0, '127.0.0.1', resolve);
+    });
+    earlyOrigin = `http://127.0.0.1:${earlyServer.address().port}`;
   });
 
   after(async () => {
     server.closeAllConnections();
-    await new Promise(resolve => {
-      server.close(resolve);
-    });
+    earlyServer.closeAllConnections();
+    await Promise.all([
+      new Promise(resolve => {
+        server.close(resolve);
+      }),
+      new Promise(resolve => {
+        earlyServer.close(resolve);
+      }),
+    ]);
   });
 
   // `makeTransport` takes the transport-wide default timeout so the HTTP-35 case can build a
@@ -575,6 +686,107 @@ describe('the transport adapters on the Node runtime', () => {
             await rm(shortDir, {recursive: true, force: true});
           }
         });
+
+        it('releases file descriptors when the server answers early (TRANSPORT-19)', async () => {
+          // Exceeds the 1,000,000-byte materialize bound so every upload streams from `node:fs`.
+          // On Node's undici-backed global `fetch`, answering 413 or 204 before the upload finishes
+          // leaves the `fileBody()` producer parked with its file handle open unless the transport
+          // abandons the producer when the response ends, is cancelled, or has no body.
+          const earlyDir = await mkdtemp(
+            join(tmpdir(), 'dexpace-filebody-early-'),
+          );
+          const payload = Buffer.alloc(2 * 1024 * 1024, 0x61);
+          const cases = [
+            ['read-413', '/early-413', 'read', 413],
+            ['close-413', '/early-413', 'close', 413],
+            ['early-204', '/early-204', 'close', 204],
+          ];
+          try {
+            for (const [label, route, mode, expectedStatus] of cases) {
+              const casePath = join(earlyDir, `${label}.bin`);
+              await writeFile(casePath, payload);
+              const transport = makeTransport();
+              try {
+                for (let attempt = 0; attempt < 10; attempt += 1) {
+                  const response = await transport.send(
+                    Request.newBuilder()
+                      .method('POST')
+                      .url(`${earlyOrigin}${route}`)
+                      .body(fileBody(casePath))
+                      .build(),
+                  );
+                  assert.equal(response.status.code, expectedStatus);
+                  if (mode === 'read') {
+                    assert.equal(await response.text(), 'too large');
+                  } else {
+                    await response.close();
+                  }
+                }
+              } finally {
+                await transport.close();
+              }
+              if (process.platform === 'linux') {
+                const openFds = await settleOpenFdsFor(casePath);
+                assert.equal(
+                  openFds,
+                  0,
+                  `${name} (${label}) leaked ${openFds} file descriptor(s)`,
+                );
+              }
+            }
+          } finally {
+            await rm(earlyDir, {recursive: true, force: true});
+          }
+        });
+      });
+
+      it('unwinds a large streaming producer on early responses whether read, closed, or body-less (TRANSPORT-19)', async () => {
+        const cases = [
+          ['read-413', '/early-413', 'read', 413],
+          ['close-413', '/early-413', 'close', 413],
+          ['early-204', '/early-204', 'close', 204],
+        ];
+        for (const [label, route, mode, expectedStatus] of cases) {
+          const transport = makeTransport();
+          const producer = trackedLargeStreamingBody();
+          try {
+            const response = await transport.send(
+              Request.newBuilder()
+                .method('POST')
+                .url(`${earlyOrigin}${route}`)
+                .body(producer.body)
+                .build(),
+            );
+            assert.equal(response.status.code, expectedStatus, label);
+            if (mode === 'read') {
+              assert.equal(await response.text(), 'too large', label);
+            } else {
+              await response.close();
+            }
+            await Promise.race([
+              producer.settled,
+              new Promise(resolve => {
+                setTimeout(resolve, 1_000);
+              }),
+            ]);
+            assert.equal(
+              producer.unwound(),
+              true,
+              `${name} (${label}) never unwound streaming producer`,
+            );
+            assert.equal(
+              producer.aborted(),
+              true,
+              `${name} (${label}) did not abort streaming producer`,
+            );
+            assert.ok(
+              producer.written() < EARLY_UPLOAD_CHUNKS,
+              `${name} (${label}) ran producer to the end (${producer.written()} chunks)`,
+            );
+          } finally {
+            await transport.close();
+          }
+        }
       });
     });
   }

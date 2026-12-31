@@ -429,3 +429,233 @@ describe('fetchTransport producer-failure race (TRANSPORT-9, SEAM-30)', () => {
     expect(dispatched?.aborted).toBe(false);
   });
 });
+
+interface StallingProducer {
+  readonly body: Body;
+  readonly aborted: () => boolean;
+  readonly unwound: () => boolean;
+}
+
+/** A streaming body that blocks on backpressure forever until its sink is aborted (TRANSPORT-19). */
+function stallingProducer(): StallingProducer {
+  let wasAborted = false;
+  let didUnwind = false;
+  const chunk = new Uint8Array(64 * 1024);
+  const body: Body = {
+    kind: 'stream',
+    mediaType: 'application/octet-stream',
+    contentLength: -1,
+    replayable: false,
+    async writeTo(sink) {
+      const writer = sink.getWriter();
+      try {
+        for (;;) await writer.write(chunk);
+      } catch {
+        wasAborted = true;
+      } finally {
+        didUnwind = true;
+      }
+    },
+  };
+  return {
+    body,
+    aborted: () => wasAborted,
+    unwound: () => didUnwind,
+  };
+}
+
+function uploadRequest(body: Body): Request {
+  return Request.newBuilder()
+    .method('POST')
+    .url('http://127.0.0.1:1/upload')
+    .body(body)
+    .build();
+}
+
+describe('fetchTransport early-response producer teardown on body end/cancel (TRANSPORT-19)', () => {
+  test('unwinds a still-running producer when the response body is read to completion', async () => {
+    const producer = stallingProducer();
+    const transport = fetchTransport({
+      fetch: () =>
+        Promise.resolve(new globalThis.Response('too large', {status: 413})),
+    });
+    const response = await transport.send(uploadRequest(producer.body));
+    expect(producer.unwound()).toBe(false);
+    expect(await response.text()).toBe('too large');
+    expect(producer.unwound()).toBe(true);
+    expect(producer.aborted()).toBe(true);
+  });
+
+  test('unwinds the producer BEFORE cancelling the native response body on close()', async () => {
+    const producer = stallingProducer();
+    let unwoundBeforeNativeCancel = false;
+    let nativeCancelled = false;
+    const nativeBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode('too large'));
+        controller.close();
+      },
+      cancel() {
+        nativeCancelled = true;
+        unwoundBeforeNativeCancel = producer.unwound();
+      },
+    });
+    const transport = fetchTransport({
+      fetch: () =>
+        Promise.resolve(new globalThis.Response(nativeBody, {status: 413})),
+    });
+    const response = await transport.send(uploadRequest(producer.body));
+    await response.close();
+    expect(producer.unwound()).toBe(true);
+    expect(producer.aborted()).toBe(true);
+    expect(nativeCancelled).toBe(true);
+    expect(unwoundBeforeNativeCancel).toBe(true);
+  });
+});
+
+describe('fetchTransport early-response producer teardown on partial cancel and errors (TRANSPORT-19)', () => {
+  test('unwinds the producer when a partially-read response body is cancelled', async () => {
+    const producer = stallingProducer();
+    let nativeCancelled = false;
+    let pulls = 0;
+    const nativeBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new TextEncoder().encode(`part-${String(pulls)}`));
+      },
+      cancel() {
+        nativeCancelled = true;
+      },
+    });
+    const transport = fetchTransport({
+      fetch: () =>
+        Promise.resolve(new globalThis.Response(nativeBody, {status: 413})),
+    });
+    const response = await transport.send(uploadRequest(producer.body));
+    const reader = response.body?.getReader();
+    expect(reader).toBeDefined();
+    const first = await reader?.read();
+    expect(new TextDecoder().decode(first?.value)).toBe('part-1');
+    expect(producer.unwound()).toBe(false);
+    await reader?.cancel();
+    expect(producer.unwound()).toBe(true);
+    expect(producer.aborted()).toBe(true);
+    expect(nativeCancelled).toBe(true);
+  });
+});
+
+describe('fetchTransport early-response producer teardown on errors (TRANSPORT-19)', () => {
+  test('unwinds the producer when the response body errors mid-read', async () => {
+    const producer = stallingProducer();
+    const nativeBody = new ReadableStream<Uint8Array>({
+      pull() {
+        return Promise.reject(new Error('response stream broke'));
+      },
+    });
+    const transport = fetchTransport({
+      fetch: () =>
+        Promise.resolve(new globalThis.Response(nativeBody, {status: 413})),
+    });
+    const response = await transport.send(uploadRequest(producer.body));
+    expect(await rejection(response.bytes())).toMatchObject({
+      message: 'response stream broke',
+    });
+    expect(producer.unwound()).toBe(true);
+    expect(producer.aborted()).toBe(true);
+  });
+
+  test('unwinds the producer before cancelling the native body when adaptation throws', async () => {
+    const producer = stallingProducer();
+    let unwoundBeforeCancel = false;
+    const nativeBody = new ReadableStream<Uint8Array>({
+      cancel() {
+        unwoundBeforeCancel = producer.unwound();
+      },
+    });
+    const hostile = {
+      status: 413,
+      statusText: 'Payload Too Large',
+      body: nativeBody,
+      headers: {
+        forEach: () => {
+          throw new Error('adaptation failed');
+        },
+        getSetCookie: () => [],
+      },
+    } as unknown as globalThis.Response;
+    const transport = fetchTransport({fetch: () => Promise.resolve(hostile)});
+    expect(
+      await rejection(transport.send(uploadRequest(producer.body))),
+    ).toMatchObject({message: 'adaptation failed'});
+    expect(producer.unwound()).toBe(true);
+    expect(unwoundBeforeCancel).toBe(true);
+  });
+});
+
+describe('fetchTransport early-response producer teardown on body-less and duplex responses (TRANSPORT-19)', () => {
+  test('unwinds the producer immediately for a body-less response (204 or null body)', async () => {
+    for (const makeResponse of [
+      () => new globalThis.Response(null, {status: 204}),
+      () => new globalThis.Response(null, {status: 413}),
+    ]) {
+      const producer = stallingProducer();
+      const transport = fetchTransport({
+        fetch: () => Promise.resolve(makeResponse()),
+      });
+      const response = await transport.send(uploadRequest(producer.body));
+      expect(response.body).toBeNull();
+      expect(producer.unwound()).toBe(true);
+      expect(producer.aborted()).toBe(true);
+      await response.close();
+    }
+  });
+
+  test('unwinds the producer before cancelling a stray native body on a 204 response', async () => {
+    const producer = stallingProducer();
+    let unwoundBeforeCancel = false;
+    let nativeCancelled = false;
+    const strayBody = new ReadableStream<Uint8Array>({
+      cancel() {
+        nativeCancelled = true;
+        unwoundBeforeCancel = producer.unwound();
+      },
+    });
+    const fake204 = {
+      status: 204,
+      statusText: 'No Content',
+      body: strayBody,
+      headers: new globalThis.Headers(),
+    } as unknown as globalThis.Response;
+    const transport = fetchTransport({fetch: () => Promise.resolve(fake204)});
+    const response = await transport.send(uploadRequest(producer.body));
+    expect(response.body).toBeNull();
+    expect(producer.unwound()).toBe(true);
+    expect(nativeCancelled).toBe(true);
+    expect(unwoundBeforeCancel).toBe(true);
+  });
+
+  test('does not abort the producer prematurely when the response streams from the upload', async () => {
+    const body: Body = {
+      kind: 'stream',
+      mediaType: 'text/plain',
+      contentLength: -1,
+      replayable: false,
+      async writeTo(sink) {
+        const writer = sink.getWriter();
+        await writer.write(new TextEncoder().encode('hello '));
+        await writer.write(new TextEncoder().encode('world'));
+        await writer.close();
+      },
+    };
+    const transport = fetchTransport({
+      fetch: (_input, init) =>
+        Promise.resolve(
+          new globalThis.Response(init.body as ReadableStream<Uint8Array>, {
+            status: 200,
+          }),
+        ),
+    });
+    const response = await transport.send(uploadRequest(body));
+    expect(await response.text()).toBe('hello world');
+  });
+});

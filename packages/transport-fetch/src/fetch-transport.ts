@@ -176,44 +176,88 @@ function toNativeHeaders(
   return native;
 }
 
-function adaptResponse(
+/**
+ * Wraps a native response body so a streaming request-body producer is unwound as soon as the
+ * response stream ends, errors, or is cancelled (TRANSPORT-19).
+ *
+ * Uses `highWaterMark: 0` so the native body is never pulled or locked until the caller reads it
+ * (TRANSPORT-25). On `cancel`, the producer is abandoned BEFORE cancelling the native response
+ * body: on Node's undici-backed `fetch`, cancelling the response body releases backpressure on the
+ * request stream and lets an un-abandoned producer run its entire source to completion.
+ */
+function abandonOnBodyEnd(
+  body: ReadableStream<Uint8Array>,
+  abandon: (cause: unknown) => Promise<void>,
+): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let cancelled = false;
+  const isCancelled = (): boolean => cancelled;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        try {
+          reader ??= body.getReader();
+          activeReader = reader;
+          const {done, value} = await activeReader.read();
+          if (isCancelled()) return;
+          if (done) {
+            reader = undefined;
+            activeReader.releaseLock();
+            await abandon(new Error('response body ended'));
+            if (!isCancelled()) controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (error) {
+          if (isCancelled()) return;
+          if (reader === activeReader) reader = undefined;
+          activeReader?.releaseLock();
+          await abandon(error);
+          if (!isCancelled()) controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        cancelled = true;
+        await abandon(reason ?? new Error('response body closed'));
+        const activeReader = reader;
+        reader = undefined;
+        if (activeReader !== undefined) {
+          try {
+            await activeReader.cancel(reason);
+          } finally {
+            activeReader.releaseLock();
+          }
+          return;
+        }
+        await body.cancel(reason);
+      },
+    },
+    {highWaterMark: 0},
+  );
+}
+
+/**
+ * Decides the SDK response body stream and attaches streaming request-body teardown when needed.
+ *
+ * Body-lessness is decided here rather than inherited from the runtime: Node's `fetch` returns
+ * `null` for 204, 304 and HEAD as the spec requires, while Bun 1.3.14's returns a live
+ * `ReadableStream` for all three (measured 2026-09-05). `#exchange` unwinds the producer and
+ * cancels any declined native stream (audit #67 / #82, TRANSPORT-19, TRANSPORT-25).
+ */
+function resolveResponseBody(
   request: Request,
   fetchResponse: globalThis.Response,
-  logDrops: (dropped: readonly string[]) => void,
-): Response {
-  const raw: [string, string][] = [];
-  fetchResponse.headers.forEach((value, name) => {
-    // Set-Cookie is the one name WHATWG keeps un-joined; every other name arrives comma-joined.
-    if (name.toLowerCase() !== 'set-cookie') raw.push([name, value]);
-  });
-  for (const cookie of fetchResponse.headers.getSetCookie()) {
-    raw.push(['set-cookie', cookie]);
+  prepared: PreparedBody,
+): ReadableStream<Uint8Array> | null {
+  if (
+    hasNoResponseBody(request.method, fetchResponse.status) ||
+    fetchResponse.body === null
+  ) {
+    return null;
   }
-
-  const {headers, dropped} = degradeInboundHeaders(raw);
-  logDrops(dropped);
-
-  return (
-    Response.newBuilder()
-      .request(request)
-      // A documented best-effort default, not an observed value: the WHATWG `Response` exposes no
-      // negotiated-HTTP-version field for this transport to read (Deviation Ledger).
-      .protocol(Protocol.HTTP_1_1)
-      .status(Status.of(fetchResponse.status))
-      .reasonPhrase(fetchResponse.statusText || undefined)
-      .headers(headers)
-      // Decided here, not inherited from the runtime. Node's `fetch` returns `null` for 204, 304
-      // and HEAD as the spec requires, and Bun 1.3.14's returns a live `ReadableStream` for all
-      // three (measured 2026-09-05) -- so forwarding `fetchResponse.body` made the SHAPE of a
-      // body-less response a property of the runtime rather than of this SDK. `#exchange` releases
-      // whatever handle this declines (audit #67 / #82).
-      .body(
-        hasNoResponseBody(request.method, fetchResponse.status)
-          ? null
-          : fetchResponse.body,
-      )
-      .build()
-  );
+  if (prepared.done === undefined) return fetchResponse.body;
+  return abandonOnBodyEnd(fetchResponse.body, cause => prepared.abandon(cause));
 }
 
 /** Everything one dispatch needs beyond the request itself; keeps `max-params` at three. */
@@ -265,6 +309,37 @@ class FetchTransport implements Transport {
     }
   }
 
+  #adaptResponse(
+    request: Request,
+    fetchResponse: globalThis.Response,
+    prepared: PreparedBody,
+  ): Response {
+    const raw: [string, string][] = [];
+    fetchResponse.headers.forEach((value, name) => {
+      // Set-Cookie is the one name WHATWG keeps un-joined; every other name arrives comma-joined.
+      if (name.toLowerCase() !== 'set-cookie') raw.push([name, value]);
+    });
+    for (const cookie of fetchResponse.headers.getSetCookie()) {
+      raw.push(['set-cookie', cookie]);
+    }
+
+    const {headers, dropped} = degradeInboundHeaders(raw);
+    this.#logDrops(dropped);
+
+    return (
+      Response.newBuilder()
+        .request(request)
+        // A documented best-effort default, not an observed value: the WHATWG `Response` exposes no
+        // negotiated-HTTP-version field for this transport to read (Deviation Ledger).
+        .protocol(Protocol.HTTP_1_1)
+        .status(Status.of(fetchResponse.status))
+        .reasonPhrase(fetchResponse.statusText || undefined)
+        .headers(headers)
+        .body(resolveResponseBody(request, fetchResponse, prepared))
+        .build()
+    );
+  }
+
   async #exchange(
     request: Request,
     plan: DispatchPlan,
@@ -274,25 +349,38 @@ class FetchTransport implements Transport {
 
     if (composed?.aborted) {
       // TRANSPORT-9 / SEAM-30: this response will never reach a caller, so this producer closes it.
-      await fetchResponse.body?.cancel().catch(() => undefined);
+      // Abandon the upload producer before cancelling the native body so cancelling the response
+      // cannot release backpressure and drain an unfinished upload (TRANSPORT-19).
       await plan.prepared.abandon(composed.reason);
+      await fetchResponse.body?.cancel().catch(() => undefined);
       throw abortToSdkError(composed, composed.reason);
     }
 
     try {
       // TRANSPORT-22: a live socket is in hand, so any throw here must release it before propagating.
-      const response = adaptResponse(request, fetchResponse, this.#logDrops);
-      if (response.body === null && fetchResponse.body !== null) {
-        // A runtime handed a body for a response that cannot have one. Nothing references it any
-        // more, so releasing it is this transport's, not the caller's (TRANSPORT-25, SEAM-30).
-        await fetchResponse.body.cancel().catch(() => undefined);
+      const response = this.#adaptResponse(
+        request,
+        fetchResponse,
+        plan.prepared,
+      );
+      if (response.body === null) {
+        // TRANSPORT-19: a body-less response ends the exchange at the headers, so unwind any
+        // streaming request-body producer now -- before cancelling any stray native body.
+        await plan.prepared.abandon(
+          new Error('response completed without a body'),
+        );
+        if (fetchResponse.body !== null) {
+          // A runtime handed a body for a response that cannot have one. Nothing references it any
+          // more, so releasing it is this transport's, not the caller's (TRANSPORT-25, SEAM-30).
+          await fetchResponse.body.cancel().catch(() => undefined);
+        }
       }
       return response;
     } catch (error) {
-      await fetchResponse.body?.cancel().catch(() => undefined);
       // TRANSPORT-19: nothing is delivered on this path either, so the producer is owed its teardown
-      // exactly as on the abort branch above.
+      // exactly as on the abort branch above, before cancelling the native body.
       await plan.prepared.abandon(error);
+      await fetchResponse.body?.cancel().catch(() => undefined);
       throw error;
     }
   }

@@ -109,6 +109,65 @@ describe('pumpBody', () => {
   });
 });
 
+describe('pumpBody.abandon', () => {
+  test('unblocks a producer already parked on backpressure when readable is locked', async () => {
+    let unblocked = false;
+    const body: Body = {
+      kind: 'stream',
+      mediaType: undefined,
+      contentLength: -1,
+      replayable: false,
+      async writeTo(sink) {
+        const writer = sink.getWriter();
+        try {
+          for (;;) await writer.write(new Uint8Array(64 * 1024));
+        } finally {
+          unblocked = true;
+        }
+      },
+    };
+    const pump = pumpBody(body);
+    // Lock `readable` without pulling, matching a native `fetch` that stopped reading the upload.
+    const reader = pump.readable.getReader();
+    // Yield so the producer enters TransformStream backpressure before abandon() runs.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await pump.abandon(new Error('early response'));
+    expect(unblocked).toBe(true);
+    reader.releaseLock();
+  });
+
+  test('is a safe idempotent no-op after the producer finishes normally', async () => {
+    const pump = pumpBody(countingBody(true));
+    expect(await drain(pump.readable)).toBe('ab');
+    await pump.done;
+    await pump.abandon(new Error('response body ended'));
+    await pump.abandon(new Error('response body ended'));
+  });
+
+  test('unblocks a pipeTo producer parked on an idle source that never yields a chunk', async () => {
+    const {readable: idle} = new TransformStream<Uint8Array, Uint8Array>();
+    let unwound = false;
+    const body: Body = {
+      kind: 'stream',
+      mediaType: undefined,
+      contentLength: -1,
+      replayable: false,
+      async writeTo(sink) {
+        try {
+          await idle.pipeTo(sink, {preventCancel: true});
+        } finally {
+          unwound = true;
+        }
+      },
+    };
+    const pump = pumpBody(body);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await pump.abandon(new Error('early response'));
+    expect(unwound).toBe(true);
+    expect(idle.locked).toBe(false);
+  });
+});
+
 describe('producerFailure', () => {
   /** Settles `pending` against a marker, so "never settles" is observable without hanging the row. */
   async function raceWithTimeout(pending: Promise<never>): Promise<string> {
