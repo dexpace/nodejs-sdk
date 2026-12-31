@@ -26,10 +26,12 @@
 // whatever header it carries the credential in (audit #67 / #71).
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test';
 import {
+  BasicCredential,
   createAuthDescriptor,
   createAuthRequirement,
   createBearerToken,
   createLogger,
+  DigestCredential,
   Headers,
   NonReplayableBodyError,
   NOOP_LOGGER,
@@ -119,6 +121,13 @@ describe('XCUT-17: origin-scoped credentials are additionally stripped cross-ori
 
     // Judged against the seed origin, not the previous hop -- the two servers are genuinely
     // different origins (different ports), not one origin under two names.
+    expect(echoed.cookie).toBeNull();
+  });
+
+  test('keeps Authorization and Cookie stripped when a foreign origin redirects back (issue #189)', async () => {
+    const echoed = await followAndEcho('/redirect-cross-origin-return');
+
+    expect(echoed.authorization).toBeNull();
     expect(echoed.cookie).toBeNull();
   });
 });
@@ -325,6 +334,171 @@ describe('XCUT-16: a guarded hop stays guarded across a challenge replay', () =>
 
     expect(await rejectionOf(pending)).toBeInstanceOf(PlaintextCredentialError);
     expect(pipeline.dispatches()).toBe(1);
+    await pipeline.close();
+  });
+});
+
+interface ScriptedHop {
+  readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+/**
+ * In-memory HTTPS transport for composed-pipeline redirect+auth conformance rows that need an HTTPS
+ * origin (AUTH-28) without a TLS fixture; everything above the transport is the real pipeline.
+ */
+class RecordingRedirectTransport implements Transport {
+  readonly sent: Request[] = [];
+  readonly #hops: readonly ScriptedHop[];
+
+  constructor(hops: readonly ScriptedHop[]) {
+    this.#hops = hops;
+  }
+
+  send(request: Request): Promise<Response> {
+    const index = this.sent.length;
+    this.sent.push(request);
+    const hop = this.#hops[index] ?? {status: 200};
+    let headers = Headers.newBuilder();
+    for (const [name, value] of Object.entries(hop.headers ?? {})) {
+      headers = headers.setInbound(name, value);
+    }
+    return Promise.resolve(
+      Response.newBuilder()
+        .request(request)
+        .protocol(Protocol.HTTP_1_1)
+        .status(Status.of(hop.status))
+        .headers(headers.build())
+        .build(),
+    );
+  }
+
+  async close(): Promise<void> {
+    // Nothing to release: in-memory transport.
+  }
+}
+
+const BOOMERANG_SCRIPT: readonly ScriptedHop[] = [
+  {status: 302, headers: {Location: 'https://evil.test/x'}},
+  {status: 302, headers: {Location: 'https://api.example.com/admin/export'}},
+  {status: 200},
+];
+
+describe('XCUT-17/AUTH-29: cross-origin redirect suppression stays sticky on return to seed origin (issue #189)', () => {
+  test('Bearer token is not re-attached on api.example.com -> evil.test -> api.example.com', async () => {
+    const transport = new RecordingRedirectTransport(BOOMERANG_SCRIPT);
+    const pipeline = buildComposedPipeline({
+      transport,
+      auth: {
+        credentials: {
+          bearer: {
+            provider: () =>
+              Promise.resolve(createBearerToken('SECRET', Date.now() + 60_000)),
+          },
+        },
+        tiers: {
+          operation: createAuthDescriptor([createAuthRequirement('OAUTH2')]),
+        },
+      },
+    });
+    const res = await pipeline.runtime.send(
+      Request.newBuilder().url('https://api.example.com/start').build(),
+    );
+    expect(res.status.code).toBe(200);
+    expect(transport.sent[0]?.headers.get('Authorization')).toBe(
+      'Bearer SECRET',
+    );
+    expect(transport.sent[1]?.headers.get('Authorization')).toBeUndefined();
+    expect(transport.sent[2]?.headers.get('Authorization')).toBeUndefined();
+    await pipeline.close();
+  });
+
+  test('API key (X-Api-Key) is not re-attached on A -> B -> A', async () => {
+    const transport = new RecordingRedirectTransport(BOOMERANG_SCRIPT);
+    const pipeline = buildComposedPipeline({
+      transport,
+      auth: {
+        credentials: {
+          apiKey: {
+            credential: new NameKeyCredential('x-api-key', 'SECRET'),
+            headerName: 'X-Api-Key',
+          },
+        },
+        tiers: {
+          operation: createAuthDescriptor([createAuthRequirement('API_KEY')]),
+        },
+      },
+    });
+    await pipeline.runtime.send(
+      Request.newBuilder().url('https://api.example.com/start').build(),
+    );
+    expect(transport.sent[0]?.headers.get('X-Api-Key')).toBe('SECRET');
+    expect(transport.sent[1]?.headers.get('X-Api-Key')).toBeUndefined();
+    expect(transport.sent[2]?.headers.get('X-Api-Key')).toBeUndefined();
+    await pipeline.close();
+  });
+});
+
+describe('XCUT-17/AUTH-29: sticky cross-origin suppresses Basic and Digest 401 challenges (issue #189)', () => {
+  test('Basic 401 on return hop is left unanswered', async () => {
+    const transport = new RecordingRedirectTransport([
+      {status: 302, headers: {Location: 'https://evil.test/x'}},
+      {
+        status: 302,
+        headers: {Location: 'https://api.example.com/admin/export'},
+      },
+      {status: 401, headers: {'WWW-Authenticate': 'Basic realm="api"'}},
+      {status: 200},
+    ]);
+    const pipeline = buildComposedPipeline({
+      transport,
+      auth: {
+        credentials: {basic: new BasicCredential('alice', 'hunter2')},
+        tiers: {
+          operation: createAuthDescriptor([createAuthRequirement('BASIC')]),
+        },
+      },
+    });
+    const res = await pipeline.runtime.send(
+      Request.newBuilder().url('https://api.example.com/start').build(),
+    );
+    expect(res.status.code).toBe(401);
+    expect(pipeline.dispatches()).toBe(3);
+    expect(transport.sent[2]?.headers.get('Authorization')).toBeUndefined();
+    await pipeline.close();
+  });
+
+  test('Digest 401 on return hop is left unanswered', async () => {
+    const transport = new RecordingRedirectTransport([
+      {status: 302, headers: {Location: 'https://evil.test/x'}},
+      {
+        status: 302,
+        headers: {Location: 'https://api.example.com/admin/export'},
+      },
+      {
+        status: 401,
+        headers: {
+          'WWW-Authenticate':
+            'Digest realm="api", nonce="abc123", qop="auth", algorithm=SHA-256',
+        },
+      },
+      {status: 200},
+    ]);
+    const pipeline = buildComposedPipeline({
+      transport,
+      auth: {
+        credentials: {digest: new DigestCredential('alice', 'hunter2')},
+        tiers: {
+          operation: createAuthDescriptor([createAuthRequirement('DIGEST')]),
+        },
+      },
+    });
+    const res = await pipeline.runtime.send(
+      Request.newBuilder().url('https://api.example.com/start').build(),
+    );
+    expect(res.status.code).toBe(401);
+    expect(pipeline.dispatches()).toBe(3);
+    expect(transport.sent[2]?.headers.get('Authorization')).toBeUndefined();
     await pipeline.close();
   });
 });
