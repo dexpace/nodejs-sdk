@@ -11,13 +11,20 @@
 //     reason `engines.node` reads `>=20.3`.
 //   * `getBuildInfo().runtimeIdentity` feature-detects the host. On Node it must report the real
 //     `process.version`, which is precisely the claim NFR-15 makes and Bun cannot verify.
+//   * `createProxyOptions` / `resolveProxyOptions` credential redaction is exercised through Node's
+//     own `node:util` `inspect`/`format` and `JSON.stringify` (CFG-22), because Bun's inspect
+//     implementation is independent of Node's.
 import assert from 'node:assert/strict';
 import {describe, it} from 'node:test';
+import {format, inspect} from 'node:util';
 import {
   CancellationError,
+  ConfigurationBuilder,
+  createProxyOptions,
   defaultClock,
   getBuildInfo,
   randomUuid,
+  resolveProxyOptions,
 } from '@dexpace/core';
 // `sleepInChunks` is @internal with no public subpath, so it is reached by direct `dist/` path,
 // per this suite's import rule.
@@ -199,5 +206,97 @@ describe('getBuildInfo runtime detection on Node (CFG-36, NFR-15)', () => {
 
     assert.equal(identityTokens.length, 2);
     for (const token of identityTokens) assert.notEqual(token.trim(), '');
+  });
+});
+
+describe('ProxyOptions credential redaction on Node (CFG-22)', () => {
+  const secret = 'proxy-super-secret-password';
+
+  it('never leaks the password via util.inspect, util.format, JSON.stringify, Object.keys, or spread', () => {
+    const options = createProxyOptions({
+      type: 'http',
+      host: 'proxy.example.com',
+      port: 8080,
+      credentials: {username: 'alice', password: secret},
+    });
+    const {credentials} = options;
+    assert.ok(credentials !== undefined);
+
+    assert.equal(inspect(options), 'http://***:***@proxy.example.com:8080');
+    assert.equal(
+      inspect(credentials),
+      'ProxyCredentials{username=alice, password=***}',
+    );
+    assert.equal(
+      String(credentials),
+      'ProxyCredentials{username=alice, password=***}',
+    );
+
+    const rendered = [
+      inspect(options, {depth: null}),
+      inspect(options, {showHidden: true}),
+      inspect(options, {customInspect: false}),
+      inspect(options, {customInspect: false, showHidden: true}),
+      inspect(credentials, {showHidden: true}),
+      inspect(credentials, {customInspect: false}),
+      inspect(credentials, {customInspect: false, showHidden: true}),
+      format('%s %o %O %j', options, options, options, options),
+      format('%s %o %O %j', credentials, credentials, credentials, credentials),
+      JSON.stringify(options),
+      JSON.stringify(credentials),
+    ];
+    for (const output of rendered) {
+      assert.ok(
+        !output.includes(secret),
+        `expected redacted output, got: ${output}`,
+      );
+    }
+
+    assert.deepEqual(JSON.parse(JSON.stringify(credentials)), {
+      username: 'alice',
+    });
+    assert.deepEqual(Object.keys(credentials), ['username']);
+    assert.deepEqual({...credentials}, {username: 'alice'});
+    assert.equal(Object.isFrozen(credentials), true);
+    assert.equal(credentials.username, 'alice');
+    assert.equal(credentials.password, secret);
+  });
+
+  it('redacts credentials produced by resolveProxyOptions from env and properties', () => {
+    const fromEnv = resolveProxyOptions(
+      new ConfigurationBuilder()
+        .withEnvSource(key =>
+          key === 'HTTPS_PROXY'
+            ? `http://alice:${secret}@proxy.example.com:8080`
+            : undefined,
+        )
+        .withPropertySource(() => undefined)
+        .build(),
+    );
+    const fromProps = resolveProxyOptions(
+      new ConfigurationBuilder()
+        .withEnvSource(() => undefined)
+        .withPropertySource(
+          key =>
+            ({
+              'https.proxyHost': 'proxy.example.com',
+              'https.proxyPort': '8080',
+              'https.proxyUser': 'alice',
+              'https.proxyPassword': secret,
+            })[key],
+        )
+        .build(),
+    );
+
+    for (const resolved of [fromEnv, fromProps]) {
+      assert.ok(resolved !== null);
+      assert.ok(resolved.credentials !== undefined);
+      assert.ok(!inspect(resolved).includes(secret));
+      assert.ok(!inspect(resolved.credentials).includes(secret));
+      assert.ok(!JSON.stringify(resolved).includes(secret));
+      assert.ok(!JSON.stringify(resolved.credentials).includes(secret));
+      assert.equal(resolved.credentials.username, 'alice');
+      assert.equal(resolved.credentials.password, secret);
+    }
   });
 });

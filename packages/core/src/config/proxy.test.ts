@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/config/proxy.test.ts
 // Exercises: CFG-22 (immutable model, credential-masking string form via formatProxyOptions and the
-// own toString the factory attaches), CFG-23 (glob bypass -- full string, case-insensitive,
+// own toString/inspect the factory attaches, plus redacted credentials under util.inspect,
+// JSON.stringify, Object.keys and spread), CFG-23 (glob bypass -- full string, case-insensitive,
 // metacharacters literal, compiled once at construction), CFG-24 (property layer ahead of
 // environment, HTTPS ahead of HTTP, port from the host's own layer, https-only credentials, never
 // throws), CFG-25 (explicit in-range port, no guessing), CFG-26 (separator escape and token order),
 // CFG-27 (a bare "*" is bypass-all), CFG-28 (nothing reads the environment implicitly).
 import {describe, expect, test} from 'bun:test';
+import {inspect} from 'node:util';
 import fc from 'fast-check';
 import type {Configuration} from './configuration.js';
 import {ConfigurationBuilder} from './configuration.js';
-import type {ProxyOptions} from './proxy.js';
+import type {ProxyCredentials, ProxyOptions} from './proxy.js';
 import {
   compiledGlobs,
   createProxyOptions,
@@ -30,10 +32,19 @@ import {
  * A pure type widening: it asserts nothing about the argument, and is applied below to a hand-built
  * literal that provably has no own `toString`. {@link hasOwnToString} is the one that checks.
  */
-function asStringable(options: ProxyOptions): ProxyOptions & {
+function asStringable<T extends ProxyOptions | ProxyCredentials>(
+  value: T,
+): T & {
   toString(): string;
 } {
-  return options;
+  return value;
+}
+
+function requireCredentials(options: ProxyOptions): ProxyCredentials {
+  if (options.credentials === undefined) {
+    throw new Error('expected proxy options to carry credentials');
+  }
+  return options.credentials;
 }
 
 /** Whether `options` carries its own `toString` at all, as distinct from inheriting Object's. */
@@ -141,6 +152,143 @@ describe('createProxyOptions (CFG-22)', () => {
     patterns.push('*.other');
 
     expect(options.nonProxyHosts).toEqual(['*.internal']);
+  });
+});
+
+describe('createProxyOptions credential redaction (CFG-22)', () => {
+  const secret = 'proxy-hunter2';
+
+  test('redacts credentials in util.inspect, including showHidden and customInspect=false', () => {
+    const options = createProxyOptions({
+      type: 'http',
+      host: 'proxy.example.com',
+      port: 8080,
+      credentials: {username: 'alice', password: secret},
+    });
+    const credentials = requireCredentials(options);
+
+    expect(inspect(options)).toBe('http://***:***@proxy.example.com:8080');
+    expect(inspect(options)).not.toContain('alice');
+    expect(inspect(credentials)).toBe(
+      'ProxyCredentials{username=alice, password=***}',
+    );
+    expect(String(asStringable(credentials))).toBe(
+      'ProxyCredentials{username=alice, password=***}',
+    );
+    for (const rendered of [
+      inspect(options, {depth: null}),
+      inspect(options, {showHidden: true}),
+      inspect(options, {customInspect: false}),
+      inspect(options, {customInspect: false, showHidden: true}),
+      inspect(credentials, {showHidden: true}),
+      inspect(credentials, {customInspect: false}),
+      inspect(credentials, {customInspect: false, showHidden: true}),
+    ]) {
+      expect(rendered).not.toContain(secret);
+    }
+  });
+
+  test('omits the password from JSON.stringify, Object.keys, and object spread', () => {
+    const options = createProxyOptions({
+      type: 'http',
+      host: 'proxy.example.com',
+      port: 8080,
+      credentials: {username: 'alice', password: secret},
+    });
+    const credentials = requireCredentials(options);
+
+    expect(JSON.stringify(options)).not.toContain(secret);
+    expect(JSON.stringify(credentials)).not.toContain(secret);
+    expect(JSON.parse(JSON.stringify(credentials))).toEqual({
+      username: 'alice',
+    });
+    expect(Object.keys(credentials)).toEqual(['username']);
+    const spread: Record<string, unknown> = {...credentials};
+    expect(spread).toEqual({username: 'alice'});
+    expect('password' in spread).toBe(false);
+    expect(Object.getOwnPropertyNames(credentials)).toEqual(['username']);
+  });
+});
+
+describe('createProxyOptions credential immutability (CFG-22)', () => {
+  test('freezes credentials, copies caller input, and keeps .password readable for transports', () => {
+    const callerCreds = {username: 'alice', password: 'original-password'};
+    const options = createProxyOptions({
+      type: 'http',
+      host: 'proxy.example.com',
+      port: 8080,
+      credentials: callerCreds,
+    });
+    callerCreds.username = 'mallory';
+    callerCreds.password = 'mutated-password';
+
+    const credentials = requireCredentials(options);
+    expect(Object.isFrozen(credentials)).toBe(true);
+    expect(credentials.username).toBe('alice');
+    expect(credentials.password).toBe('original-password');
+
+    const derived = createProxyOptions({...options, bypassAll: true});
+    const derivedCreds = requireCredentials(derived);
+    expect(derivedCreds.username).toBe('alice');
+    expect(derivedCreds.password).toBe('original-password');
+    expect(inspect(derived)).toBe('http://***:***@proxy.example.com:8080');
+  });
+
+  test('never leaks arbitrary passwords through inspect, toString, or JSON.stringify', () => {
+    fc.assert(
+      fc.property(fc.string(), fc.string(), (username, password) => {
+        const options = createProxyOptions({
+          type: 'http',
+          host: 'proxy.example.com',
+          port: 8080,
+          credentials: {username, password},
+        });
+        const credentials = requireCredentials(options);
+
+        expect(inspect(options)).toBe('http://***:***@proxy.example.com:8080');
+        expect(inspect(credentials)).toBe(
+          `ProxyCredentials{username=${username}, password=***}`,
+        );
+        expect(String(asStringable(credentials))).toBe(
+          `ProxyCredentials{username=${username}, password=***}`,
+        );
+        expect(JSON.parse(JSON.stringify(credentials))).toEqual({username});
+        expect(credentials.username).toBe(username);
+        expect(credentials.password).toBe(password);
+      }),
+    );
+  });
+});
+
+describe('resolveProxyOptions credential redaction (CFG-22)', () => {
+  test('redacts credentials resolved from both the environment and property layers', () => {
+    const secret = 'resolved-hunter2';
+    const fromEnv = resolvedProxy(
+      configWith({
+        HTTPS_PROXY: `http://alice:${secret}@proxy.example.com:8080`,
+      }),
+    );
+    const fromProps = resolvedProxy(
+      configWith(
+        {},
+        {
+          'https.proxyHost': 'proxy.example.com',
+          'https.proxyPort': '8080',
+          'https.proxyUser': 'alice',
+          'https.proxyPassword': secret,
+        },
+      ),
+    );
+
+    for (const options of [fromEnv, fromProps]) {
+      const credentials = requireCredentials(options);
+      expect(inspect(options)).not.toContain(secret);
+      expect(inspect(credentials)).not.toContain(secret);
+      expect(JSON.stringify(options)).not.toContain(secret);
+      expect(JSON.stringify(credentials)).not.toContain(secret);
+      expect(credentials.username).toBe('alice');
+      expect(credentials.password).toBe(secret);
+    }
   });
 });
 
@@ -371,7 +519,8 @@ describe('resolveProxyOptions from the environment (CFG-24, CFG-25)', () => {
       configWith({HTTPS_PROXY: 'http://us%40er:p%3Ass@proxy.example.com:8080'}),
     );
 
-    expect(options?.credentials).toEqual({username: 'us@er', password: 'p:ss'});
+    expect(options?.credentials?.username).toBe('us@er');
+    expect(options?.credentials?.password).toBe('p:ss');
   });
 
   test('maps a socks5 scheme to the socks5 proxy type', () => {
@@ -656,10 +805,8 @@ describe('resolveProxyOptions property credentials (CFG-24)', () => {
     );
 
     expect(options?.host).toBe('plain.example.com');
-    expect(options?.credentials).toEqual({
-      username: 'user',
-      password: 'secret',
-    });
+    expect(options?.credentials?.username).toBe('user');
+    expect(options?.credentials?.password).toBe('secret');
   });
 
   test('resolves to null when the property host has no port', () => {
