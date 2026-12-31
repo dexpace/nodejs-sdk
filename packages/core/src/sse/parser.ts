@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/sse/parser.ts
-import type {BufferedSource} from '../io/buffered-source.js';
 import {makeSseEvent, type SseEvent} from './event.js';
 import {SSE_END, SseLineReader} from './line-reader.js';
 
@@ -12,6 +11,11 @@ import {SSE_END, SseLineReader} from './line-reader.js';
  * value would parse to a *different* number than the server sent. Reject instead.
  */
 const MAX_RETRY_MS = Number.MAX_SAFE_INTEGER;
+
+/** Options for configuring {@link SseParser}. @internal */
+export interface SseParserOptions {
+  readonly maxLineBytes?: number | undefined;
+}
 
 interface BlockState {
   id: string | undefined;
@@ -34,13 +38,12 @@ function emptyBlock(): BlockState {
 }
 
 /**
- * The WHATWG SSE line/field grammar as a state machine (SSE-1, SSE-3–SSE-16).
+ * The WHATWG SSE line/field grammar as a synchronous chunk-fed state machine (SSE-1, SSE-3–SSE-16).
  *
  * A class rather than a generator, for two reasons the spec forces: SSE-15 requires the end sentinel to stay
  * stable across repeated pulls, and SSE-16 requires exactly one piece of state (BOM-consumed) to persist while
- * the last-event-id explicitly does **not**. A generator would also make SSE-17's "must not own or close the
- * source" the harder thing to guarantee, since a `finally` is the natural place to clean up. Ownership is
- * introduced one layer up, by the stream facade.
+ * the last-event-id explicitly does **not**. Driving it with byte chunks rather than owning a source also
+ * guarantees SSE-17 by construction; ownership is introduced one layer up, by the stream facade.
  *
  * Deliberately deviates from strict WHATWG in three ways the spec mandates replicating: comments are exposed,
  * dispatch is permissive (any field set emits), and a pending block dispatches at EOF without a blank line.
@@ -52,18 +55,44 @@ export class SseParser {
   #block = emptyBlock();
   #ended = false;
 
-  constructor(
-    source: BufferedSource,
-    options?: {maxLineBytes?: number | undefined},
-  ) {
-    this.#lines = new SseLineReader(source, options?.maxLineBytes);
+  constructor(options?: SseParserOptions) {
+    this.#lines = new SseLineReader(options?.maxLineBytes);
   }
 
-  async next(): Promise<SseEvent | typeof SSE_END> {
+  /**
+   * Queue a chunk of bytes for synchronous event extraction. Empty chunks are skipped (#148).
+   *
+   * Callers driving `nextEvent()` directly must drain the previous chunk to `undefined` before calling
+   * `feed()` again.
+   */
+  feed(chunk: Uint8Array): void {
+    if (this.#ended) return;
+    this.#lines.feed(chunk);
+  }
+
+  /** Signal end of stream so any pending block dispatches at EOF (SSE-14). */
+  finish(): void {
+    this.#lines.finish();
+  }
+
+  /**
+   * Extract the next event synchronously from buffered input.
+   * Returns `undefined` when more bytes are needed, or `SSE_END` once exhausted (SSE-15).
+   */
+  nextEvent(): SseEvent | typeof SSE_END | undefined {
     if (this.#ended) return SSE_END;
 
     for (;;) {
-      const line = await this.#lines.nextLine();
+      let line: string | typeof SSE_END | undefined;
+      try {
+        line = this.#lines.nextLine();
+      } catch (e: unknown) {
+        this.#ended = true;
+        this.#block = emptyBlock();
+        throw e;
+      }
+
+      if (line === undefined) return undefined;
 
       if (line === SSE_END) {
         this.#ended = true;
@@ -79,6 +108,28 @@ export class SseParser {
       }
 
       this.#consumeLine(line);
+    }
+  }
+
+  /** Feed `chunk` and synchronously return every event it completes. */
+  push(chunk: Uint8Array): SseEvent[] {
+    this.feed(chunk);
+    const events: SseEvent[] = [];
+    for (;;) {
+      const event = this.nextEvent();
+      if (event === undefined || event === SSE_END) return events;
+      events.push(event);
+    }
+  }
+
+  /** Signal EOF and synchronously return any trailing event dispatched at end-of-stream (SSE-14, SSE-15). */
+  end(): SseEvent[] {
+    this.finish();
+    const events: SseEvent[] = [];
+    for (;;) {
+      const event = this.nextEvent();
+      if (event === undefined || event === SSE_END) return events;
+      events.push(event);
     }
   }
 

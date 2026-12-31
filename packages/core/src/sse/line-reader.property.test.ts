@@ -1,50 +1,55 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/sse/line-reader.property.test.ts
-// The guarantee the carry buffer exists to provide: how bytes arrive must not change how lines come out.
+// The guarantee the carry buffer exists to provide: how bytes arrive (including empty chunks) must not change
+// how lines come out.
 import {test} from 'bun:test';
 import fc from 'fast-check';
-import {BufferedSource} from '../io/buffered-source.js';
-import {SSE_END, SseLineReader} from './line-reader.js';
+import {SseLineReader} from './line-reader.js';
 
-const FIXTURE = 'data: a\r\ndata: b\rdata: c\n\nid: 7\ndata: tail';
+const FIXTURE =
+  '\uFEFFdata: a\r\ndata: ü😀日本語\rdata: \uFEFFc\n\nid: 7\ndata: tail';
 
-async function linesFromChunks(
-  chunks: readonly Uint8Array[],
-): Promise<string[]> {
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const c of chunks) controller.enqueue(c);
-      controller.close();
-    },
-  });
-  const reader = new SseLineReader(BufferedSource.overStream(stream));
+function linesFromChunks(chunks: readonly Uint8Array[]): string[] {
+  const reader = new SseLineReader();
   const lines: string[] = [];
-  for (;;) {
-    const line = await reader.nextLine();
-    if (line === SSE_END) return lines;
-    lines.push(line);
+  for (const chunk of chunks) {
+    lines.push(...reader.push(chunk));
   }
+  lines.push(...reader.end());
+  return lines;
 }
 
-test('the line sequence is identical for every chunk split of the same bytes', async () => {
+test('the line sequence is identical for every chunk split of the same bytes, with or without empty chunks', () => {
   const all = new TextEncoder().encode(FIXTURE);
-  const expected = await linesFromChunks([all]);
+  const expected = linesFromChunks([all]);
 
-  await fc.assert(
-    fc.asyncProperty(
-      fc.uniqueArray(fc.integer({min: 1, max: all.length - 1}), {maxLength: 4}),
-      async rawCuts => {
+  fc.assert(
+    fc.property(
+      fc.uniqueArray(fc.integer({min: 1, max: all.length - 1}), {
+        maxLength: 10,
+      }),
+      fc.array(fc.boolean(), {minLength: 12, maxLength: 12}),
+      (rawCuts, injectEmpty) => {
         const cuts = [...rawCuts].sort((a, b) => a - b);
         const chunks: Uint8Array[] = [];
         let prev = 0;
+        let idx = 0;
         for (const cut of cuts) {
+          if (injectEmpty[idx % injectEmpty.length]) {
+            chunks.push(new Uint8Array(0));
+          }
           chunks.push(all.slice(prev, cut));
           prev = cut;
+          idx += 1;
         }
         chunks.push(all.slice(prev));
-        const actual = await linesFromChunks(chunks);
+        if (injectEmpty[idx % injectEmpty.length]) {
+          chunks.push(new Uint8Array(0));
+        }
+        const actual = linesFromChunks(chunks);
         return JSON.stringify(actual) === JSON.stringify(expected);
       },
     ),
+    {numRuns: 300},
   );
 });

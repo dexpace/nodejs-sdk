@@ -2,7 +2,6 @@
 // packages/core/src/sse/lifecycle.test.ts
 // SSE-23: exactly one release across the stream's whole life, regardless of how it terminated.
 import {expect, test} from 'bun:test';
-import {BufferedSource} from '../io/buffered-source.js';
 import {SseParser} from './parser.js';
 import {SseStream} from './stream.js';
 import {MAPPER_DONE, mapperValue, typedSseStream} from './typed.js';
@@ -15,12 +14,15 @@ function counted(text: string): {stream: SseStream; closes: () => number} {
       controller.close();
     },
   });
-  const stream = new SseStream(new SseParser(BufferedSource.overStream(web)), {
-    close(): Promise<void> {
-      closeCount += 1;
-      return Promise.resolve();
+  const stream = new SseStream(
+    {reader: web.getReader(), parser: new SseParser()},
+    {
+      close(): Promise<void> {
+        closeCount += 1;
+        return Promise.resolve();
+      },
     },
-  });
+  );
   return {stream, closes: () => closeCount};
 }
 

@@ -3,7 +3,6 @@
 // Exercises: SSE-33 (mapper receives event name + newline-joined data), SSE-34 (Value/Skip/Done honored),
 // SSE-35 (lazy per-element decoding), SSE-36 (a throwing mapper releases the resource before propagating).
 import {expect, test} from 'bun:test';
-import {BufferedSource} from '../io/buffered-source.js';
 import {IoError} from '../io/errors.js';
 import type {SuppressedErrorLike} from '../suppress.js';
 import {SseParser} from './parser.js';
@@ -23,12 +22,15 @@ function streamOver(text: string): {stream: SseStream; closes: () => number} {
       controller.close();
     },
   });
-  const stream = new SseStream(new SseParser(BufferedSource.overStream(web)), {
-    close(): Promise<void> {
-      closeCount += 1;
-      return Promise.resolve();
+  const stream = new SseStream(
+    {reader: web.getReader(), parser: new SseParser()},
+    {
+      close(): Promise<void> {
+        closeCount += 1;
+        return Promise.resolve();
+      },
     },
-  });
+  );
   return {stream, closes: () => closeCount};
 }
 
@@ -136,9 +138,12 @@ test('a release failure while a mapper error is in flight is attached as suppres
       controller.close();
     },
   });
-  const stream = new SseStream(new SseParser(BufferedSource.overStream(web)), {
-    close: () => Promise.reject(closeFailure),
-  });
+  const stream = new SseStream(
+    {reader: web.getReader(), parser: new SseParser()},
+    {
+      close: () => Promise.reject(closeFailure),
+    },
+  );
 
   let caught: unknown;
   try {
