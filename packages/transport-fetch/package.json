@@ -25,10 +25,10 @@
   ],
   "sideEffects": false,
   "dependencies": {
-    "@dexpace/transport-shared": "workspace:*"
+    "@dexpace/transport-shared": "workspace:^"
   },
   "peerDependencies": {
-    "@dexpace/core": "workspace:*"
+    "@dexpace/core": "workspace:^"
   },
   "peerDependenciesMeta": {
     "@dexpace/core": {

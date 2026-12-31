@@ -30,20 +30,30 @@ header comment points here.
 
 ## What is wired
 
-**The release workflow, authored 2026-09-02.** `.github/workflows/release.yml` triggers on `push` to `main`
-and on nothing else (`:32-34`), with a second `if: github.ref == 'refs/heads/main'` guard on the job
-(`:56`) so a copied trigger cannot publish from a branch. It pins Bun from `.bun-version` exactly the way
-`ci.yml` does (`:67-69`), installs with `--frozen-lockfile` (`:71-72`), runs `bun run build` so a broken
-tree fails before the registry is touched (`:80-81`), and hands `changesets/action@v1` the lockfile-pinned
-binary directly — `publish: node_modules/.bin/changeset publish` (`:98`), not `bun run changeset publish`
-(which routes through `scripts/changeset.mjs`, a rename wrapper) and not `bun x` (which would fall back to
-fetching the CLI from the registry). It sets `permissions: {contents: write, pull-requests: write, id-token:
-write}` (`:43-49`) — `id-token: write` is what makes provenance possible at all, since npm exchanges the
-GitHub OIDC token for the signed attestation — `NPM_CONFIG_PROVENANCE: 'true'` (`:108`) so every
-`npm publish` the action drives is a provenance publish rather than a flag one call site can forget, and a
-`concurrency` group keyed on the workflow and ref with `cancel-in-progress: false` (`:39-41`) so two pushes
-to `main` cannot publish concurrently and a publish already writing to the registry is never killed
-mid-flight.
+**The release workflow, authored 2026-09-02 (updated for Issue #130).** `.github/workflows/release.yml`
+triggers on `push` to `main` and on nothing else (`:32-34`), with a second `if: github.ref == 'refs/heads/main'`
+guard on the job (`:56`) so a copied trigger cannot publish from a branch. It pins Bun from `.bun-version`
+exactly the way `ci.yml` does (`:67-69`), installs with `--frozen-lockfile` (`:71-72`), runs `bun run build`
+so a broken tree fails before the registry is touched (`:80-81`), and hands `changesets/action@v1`
+`version: node_modules/.bin/changeset version` and `publish: node scripts/publish-packages.mjs` — never
+`bun x` (which could fetch unpinned tooling from the registry).
+
+Why `publish` wraps `node_modules/.bin/changeset`: in a Bun workspace, `@changesets/cli` 3.x's
+`getPublishTool()` falls back to `npm publish`, which does not rewrite `workspace:` or `catalog:` specifiers
+(causing `EUNSUPPORTEDPROTOCOL` on consumer installs). Meanwhile `bun publish` lacks `--provenance` support,
+and `bun pm pack` in Bun 1.3.14 reads stale workspace versions from `bun.lock` after `changeset version`
+bumps `packages/*/package.json`. `scripts/publish-packages.mjs` therefore computes the release plan with
+`node_modules/.bin/changeset publish-plan`, runs each unpublished package's `prepublishOnly` gate, packs
+rewritten tarballs via `scripts/pack-workspace.mjs` from live `packages/*/package.json` versions (rewriting
+`workspace:^` to `^<version>` and verifying zero `workspace:`/`catalog:` entries survive in the `.tgz`), and
+passes the artifact directory to `node_modules/.bin/changeset publish --from-pack-dir <dir>`. That still
+publishes via `npm publish <tarball>`, preserving `permissions: {contents: write, pull-requests: write,
+id-token: write}` (`:43-49`), `NPM_CONFIG_PROVENANCE: 'true'` (`:127`) for `NFR-16`, git tags, and
+`changesets/action` output. A `concurrency` group keyed on the workflow and ref with
+`cancel-in-progress: false` (`:39-41`) ensures two pushes to `main` cannot publish concurrently and a publish
+already writing to the registry is never killed mid-flight. The `bun run verify:pack-install` CI gate runs
+the exact same packer on every pull request, installs all nine tarballs offline via `npm install` in an empty
+project, verifies a single `@dexpace/core` copy, and imports all nine packages under Node.
 
 *Corrected 2026-08-29, kept because §10 Item 14 once claimed otherwise:* before that date only
 `prepublishOnly` was wired. `--provenance` appeared in no `package.json`, no workflow and no `.npmrc`, and
@@ -52,18 +62,21 @@ there was no release workflow at all. There is still no `.npmrc`; `changesets/ac
 
 **`prepublishOnly`, on all nine publishable packages.** Each runs
 `bun run build && bun run api:ci && publint . && attw --pack . --ignore-rules cjs-resolves-to-esm` (for
-example `packages/core/package.json:34`), so npm aborts that package's publish if the build, the API-report
-check, the release-shape lint or the types-resolution check fails. The runner satisfies it out of the frozen
-install: Bun, `@microsoft/api-extractor`, `publint` and `@arethetypeswrong/cli` are all root
-devDependencies. The two `private` packages — `@dexpace/shrink-test` and `@dexpace/transport-conformance` —
-carry no `prepublishOnly`, because nothing publishes them.
+example `packages/core/package.json:34`), and `scripts/publish-packages.mjs` executes it per unpublished
+package before packing its tarball so a broken build, API-report diff, release-shape lint or types-resolution
+check aborts the publish before touching the registry. The runner satisfies it out of the frozen install:
+Bun, `@microsoft/api-extractor`, `publint` and `@arethetypeswrong/cli` are all root devDependencies. The two
+`private` packages — `@dexpace/shrink-test` and `@dexpace/transport-conformance` — carry no `prepublishOnly`,
+because nothing publishes them.
 
 **Release mechanics, confirmed by the maintainer 2026-09-02.** Releases run from `main` only, so no branch,
-tag or manual dispatch can publish. Every package is still at `version: "0.0.0"`, so the **first
-`changeset version` run sets the initial published version for all nine at once** — there is no per-package
-history to reconcile and no partially released set to inherit. A change lands on `main` with a changeset,
-the workflow opens or updates a "Version Packages" pull request, and merging that pull request runs the
-workflow again with no changesets left, which is the run that publishes.
+tag or manual dispatch can publish. Every package is still at `version: "0.0.0"`, and `.changeset/config.json`
+places all nine publishable packages in a `fixed` group during `0.x` so `0.x` minor bumps move all nine in
+lockstep and `^0.x.y` peer ranges never go out of range across adapters. The **first `changeset version` run
+sets the initial published version for all nine at once** — there is no per-package history to reconcile and
+no partially released set to inherit. A change lands on `main` with a changeset, the workflow opens or
+updates a "Version Packages" pull request, and merging that pull request runs the workflow again with no
+changesets left, which is the run that publishes.
 
 ## Prerequisite already met — the `repository` field
 

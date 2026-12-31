@@ -78,6 +78,13 @@ jobs:
       - name: Dual JS/TS consumption check
         run: bun run verify:dual-consumption
 
+      # Packs every publishable package through the same manifest-rewriting packer the release
+      # workflow uses (no raw `workspace:` or `catalog:` left behind), installs all nine offline
+      # via real `npm install` into an empty project, verifies a single `@dexpace/core` copy, and
+      # imports all nine under Node (Issue #130, NFR-2).
+      - name: Packed tarball install and import check
+        run: bun run verify:pack-install
+
       - name: Consumer typecheck against the published .d.ts
         run: bun run verify:consumer-types
 

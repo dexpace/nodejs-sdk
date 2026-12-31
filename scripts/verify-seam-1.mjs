@@ -61,13 +61,28 @@ for (const dir of packageDirs) {
       0,
       `SEAM-1 / NFR-2 violation: ${manifest.name} declared unexpected runtime dependencies: ${unexpected.join(', ')}`,
     );
+    for (const [dep, range] of Object.entries(manifest.dependencies ?? {})) {
+      if (dep.startsWith('@dexpace/')) {
+        assert.equal(
+          range,
+          'workspace:^',
+          `packaging violation: ${manifest.name} must declare internal dependency ${dep} as "workspace:^" (got ${JSON.stringify(range)}) so packed tarballs emit a caret semver range instead of pinning an exact version`,
+        );
+      }
+    }
   }
 
   if (manifest.name === '@dexpace/core') continue;
 
+  const corePeerRange = manifest.peerDependencies?.['@dexpace/core'];
   assert.ok(
-    manifest.peerDependencies?.['@dexpace/core'],
+    corePeerRange,
     `dual-package hazard: ${manifest.name} must declare @dexpace/core as a peerDependency, not a regular dependency`,
+  );
+  assert.equal(
+    corePeerRange,
+    'workspace:^',
+    `packaging violation: ${manifest.name} must declare @dexpace/core peerDependency as "workspace:^" (got ${JSON.stringify(corePeerRange)}) so packed tarballs emit a caret semver range rather than pinning an exact version`,
   );
   assert.ok(
     manifest.peerDependenciesMeta?.['@dexpace/core'],

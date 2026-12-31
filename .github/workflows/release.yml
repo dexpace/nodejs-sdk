@@ -93,19 +93,27 @@ jobs:
       - name: Version pull request, or publish
         uses: changesets/action@v1
         with:
-          # The lockfile-pinned changesets binary, invoked directly.
+          # Route publishing through `scripts/publish-packages.mjs` instead of bare
+          # `node_modules/.bin/changeset publish`.
           #
-          # NOT `bun run changeset publish`: that routes through scripts/changeset.mjs, a wrapper
-          # whose only job is renaming a newly *created* changeset file. `publish` is already in
-          # its passthrough list, so on this path the wrapper adds a process layer and a second
-          # `bunx` resolution and changes nothing.
+          # In a Bun workspace, `@changesets/cli` 3.x's `getPublishTool()` falls back to
+          # `npm publish`, which does not rewrite `workspace:` or `catalog:` protocol specifiers
+          # (Issue #130). Meanwhile `bun publish` lacks `--provenance` support (NFR-16) and
+          # `bun pm pack` in Bun 1.3.14 reads stale workspace versions from `bun.lock` after
+          # `changeset version` bumps `packages/*/package.json`.
           #
-          # NOT `bun x changeset publish` either: `bun x` falls back to fetching from the registry
-          # when local resolution misses, and a release path must never publish using tooling the
-          # lockfile did not pin. `bun install --frozen-lockfile` ran immediately above, so
-          # node_modules/.bin/changeset is guaranteed present and guaranteed to be the pinned
-          # @changesets/cli.
-          publish: node_modules/.bin/changeset publish
+          # `scripts/publish-packages.mjs` uses the lockfile-pinned `node_modules/.bin/changeset`
+          # to compute the publish plan, runs each unpublished package's `prepublishOnly` gate,
+          # packs every tarball via `scripts/pack-workspace.mjs` (rewriting `workspace:` and
+          # `catalog:` from live `packages/*/package.json` manifests and verifying the emitted
+          # `.tgz`), and hands the packed artifact directory to
+          # `node_modules/.bin/changeset publish --from-pack-dir <dir>` — which publishes via
+          # `npm publish <tarball>` so `NPM_CONFIG_PROVENANCE`, git tags, and `changesets/action`
+          # output all work identically.
+          #
+          # NOT `bun x changeset`: `bun x` falls back to fetching from the registry when local
+          # resolution misses, and a release path must never run unpinned tooling.
+          publish: node scripts/publish-packages.mjs
           version: node_modules/.bin/changeset version
           title: 'chore: version packages'
           commit: 'chore: version packages'

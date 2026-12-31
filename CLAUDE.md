@@ -140,10 +140,11 @@ Release-shape and invariant gates:
 ```bash
 bun run lint:publish              # publint + attw against every built package
 bun run verify:dual-consumption   # plain `node` imports each built package and exercises it end to end
+bun run verify:pack-install       # packs all nine with rewritten ranges, installs offline via npm in an empty project, and imports all nine
 bun run verify:consumer-types     # the built .d.ts compiles on the declared `lib` with types: []
 bun run test:node                 # CI runs this as a matrix over engines.node's floor and current LTS
 bun run verify:seam-1             # zero runtime dependencies in EVERY package, plus the @dexpace/core
-                                  # peer-dependency rule that guards the dual-package hazard
+                                  # peer-dependency (`workspace:^`) rule that guards the dual-package hazard
 bun run verify:sse-37             # no serde dependency and no reconnect path in core SSE
 bun run verify:runtime-floor      # tsconfig target vs package engines.node consistency
 bun run verify:test-partition     # the five files that keep tests/ and tests/node-conformance/ apart
@@ -156,8 +157,8 @@ bun run test:scripts              # the gates' OWN tests (node --test scripts/*.
 bun run audit                     # bun audit --audit-level=high --prod
 ```
 
-**Every one of these is a blocking CI step.** `.github/workflows/ci.yml` is **22 named steps across two
-jobs** — 19 in `ci`, 3 in the `node-conformance` matrix that runs after it. Run the full set before claiming
+**Every one of these is a blocking CI step.** `.github/workflows/ci.yml` is **23 named steps across two
+jobs** — 20 in `ci`, 3 in the `node-conformance` matrix that runs after it. Run the full set before claiming
 work is done; `bun run test` passing is not sufficient evidence, and the one command that runs all of them in
 CI's order is:
 
@@ -169,7 +170,7 @@ The per-step reasoning, including why `verify:reproducible-build` must run last 
 blocking at all, is `docs/sdk-documentation/quality-gates.md`.
 
 `test:scripts` tests the *gates themselves* — the knowledge CLI, `verify-seam-1.mjs`, `verify-sse-37.mjs`,
-`verify-knowledge-structure.mjs`, `verify-test-partition.mjs`. Phase 10 made it a blocking CI step, closing
+`verify-knowledge-structure.mjs`, `verify-test-partition.mjs`, `pack-workspace.mjs`. Phase 10 made it a blocking CI step, closing
 `docs/work/mvp/2026-09-04-open-items-dissolution.md` H13. It was not one before, and the proof that it should have been is that
 `knowledge.test.mjs` had been failing on `main` since `36c3f96` with nobody noticing. A gate whose own logic
 degrades still exits 0, so nothing else in the run would.

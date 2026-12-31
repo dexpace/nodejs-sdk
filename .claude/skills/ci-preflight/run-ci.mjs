@@ -101,6 +101,12 @@ const STEPS = [
     tier: 'gate',
   },
   {
+    id: 'verify:pack-install',
+    ci: 'Packed tarball install and import check',
+    cmd: 'bun run verify:pack-install',
+    tier: 'gate',
+  },
+  {
     id: 'verify:consumer-types',
     ci: 'Consumer typecheck against the published .d.ts',
     cmd: 'bun run verify:consumer-types',

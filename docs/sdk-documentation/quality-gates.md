@@ -1,7 +1,7 @@
 # Quality gates
 
-Twenty named steps across two CI jobs, every one of them blocking
-([`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)). Seventeen in the `ci` job, three in a
+Twenty-three named steps across two CI jobs, every one of them blocking
+([`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)). Twenty in the `ci` job, three in a
 `node-conformance` matrix that runs after it. `bun run test` passing is not evidence that the work is
 done; the whole set is.
 
@@ -26,16 +26,19 @@ mise. Both matter: Phase 8a's transport rows passed on Bun 1.4.0 and failed thre
 | Lint | `lint` | `gts lint` — formatting **and** type-aware rules, both fatal |
 | Build | `build` | Every package's `dist/` |
 | Test | `test --coverage` | Both Bun test trees, one coverage report, 80% line floor |
+| Example canaries | `test:examples` | Exercises the `examples/` consumers against the built workspace |
 | Gate self-tests | `test:scripts` | The gates' own logic, on `node --test` |
 | API surface | `api` | All 9 committed `etc/*.api.md` reports match |
 | Package health | `lint:publish` | `publint` + `attw` over every built package |
 | Dual consumption | `verify:dual-consumption` | Plain `node` imports each built package and exercises it |
+| Packed tarball install | `verify:pack-install` | Packs all nine packages with rewritten `workspace:`/`catalog:` ranges, installs offline via `npm` into an empty project, checks single `@dexpace/core` copy, and imports all nine under Node |
 | Consumer types | `verify:consumer-types` | The built `.d.ts` compiles on the declared `lib` with `types: []` |
-| SEAM-1 | `verify:seam-1` | Zero runtime dependencies in **every** package, plus the `@dexpace/core` peer rule |
+| SEAM-1 | `verify:seam-1` | Zero runtime dependencies in **every** package, plus the `@dexpace/core` `workspace:^` peer rule |
 | SSE-37/38 | `verify:sse-37` | No serde dependency and no reconnect path in core SSE |
 | Runtime floor | `verify:runtime-floor` | `tsconfig` target and `engines.node` agree |
 | Test partition | `verify:test-partition` | The five files that keep the two `tests/` suites apart |
-| Reproducible build | `verify:reproducible-build` | Two clean builds of one tree agree, `dist/` and tarball (`NFR-12`) |
+| Import cycles | `verify:import-cycles` | No import cycle in any package's `src/` (type-only edges count) |
+| Reproducible build | `verify:reproducible-build` | Two clean builds of one tree agree, `dist/` and rewritten publishable tarballs (`NFR-12`) |
 | Dependency audit | `audit` | `bun audit --audit-level=high --prod` |
 
 Three of those deserve their reasons stated, because each exists because something silently broke.
