@@ -457,28 +457,41 @@ export class DigestCredential {
  * A throwing or rejecting provider propagates and is never cached — `bearer-cache.ts` simply does not
  * catch around the call, so that falls out of the structure rather than needing an explicit branch.
  *
- * **A provider MUST carry its own deadline.** It takes NO parameters, deliberately -- not even an
- * optional `{signal}` bag. AUTH-34 coalesces every concurrent caller racing on a missing or expiring
- * token onto ONE fetch, so that fetch belongs to no single request: handing it one caller's signal
- * would let a stranger's cancellation reject callers who never aborted, including a caller who
- * supplied no signal at all, and would let a request that merely finished tear down a refresh other
- * requests are joined to. `bearer-cache.ts` races each caller's own WAIT against that caller's own
- * signal instead, which cancels the wait without cancelling the work.
+ * **Fetch-scoped cancellation (`signal`).** AUTH-34 coalesces every concurrent caller racing on a
+ * missing or expiring token onto ONE fetch, so that fetch is owned by the cache rather than by any
+ * single caller. The cache creates a dedicated `AbortController` per fetch and passes its `signal`
+ * here:
  *
- * Since nothing can ever populate a signal parameter, there is no signal parameter -- a slot
- * documented as never filled is worse than no slot, because a caller writes code against it and then
- * wonders why cancelling does nothing. The consequence is that nothing outside the provider can bound
- * the fetch, so the provider must bound itself:
+ * - It aborts if the cache's default fetch timeout (30 s) elapses — even if the provider ignores
+ *   `signal`, the cache evicts the in-flight slot and rejects waiting callers with a timeout
+ *   `TransportFailureError`, so one hung fetch cannot block later calls.
+ * - It aborts when the last waiting caller cancels. If one caller aborts while another coalesced
+ *   caller is still waiting, the aborting caller stops waiting promptly and the shared fetch keeps
+ *   running.
+ * - Background refreshes triggered in the expiring-but-valid zone outlive the triggering request's
+ *   cancellation and remain bounded by the fetch timeout.
+ *
+ * Providers SHOULD forward `signal` to their underlying I/O (and MAY combine it with a tighter
+ * deadline via `AbortSignal.any([signal, AbortSignal.timeout(5_000)])`). Existing zero-argument
+ * providers remain assignable.
+ *
+ * **Calling the token endpoint through the same client.** Calling back into the same authenticated
+ * client without overriding auth re-enters the same bearer cache and immediately rejects with
+ * `AuthResolutionError`. Pass a per-call `NO_AUTH` requirement via `RequestOptions.auth` instead:
  *
  * ```ts
- * const provider: TokenProvider = () => fetchToken({signal: AbortSignal.timeout(5_000)});
+ * const noAuth = RequestOptions.newBuilder()
+ *   .auth(createAuthDescriptor([createAuthRequirement('NO_AUTH')]))
+ *   .build();
+ * const provider: TokenProvider = async signal => {
+ *   const response = await client.send(tokenRequest, noAuth, signal);
+ *   // parse token from response...
+ * };
  * ```
  *
- * `docs/knowledge/harvested/concurrency-and-async.md`'s "every external I/O call must carry a deadline" is the
- * rule this discharges; its "pass the caller's signal down to the I/O primitive" rule is the one
- * deliberately not applied here, because the premise it rests on -- that the call owns the I/O -- is
- * false for a coalesced fetch. Recorded in the phase checklist's Deviation Ledger.
+ * @param signal - fetch-scoped abort signal; aborts on fetch timeout or when the last waiting caller leaves.
+ * @returns a promise resolving to the fetched {@link BearerToken}.
  *
  * @public
  */
-export type TokenProvider = () => Promise<BearerToken>;
+export type TokenProvider = (signal?: AbortSignal) => Promise<BearerToken>;

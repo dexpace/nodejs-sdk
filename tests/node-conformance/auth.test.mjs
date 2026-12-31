@@ -20,11 +20,13 @@
 // `countingResponse()`'s `cancel()`/`pull()` hooks, and Node's timing there is an independent
 // implementation of Bun's.
 //
-// A fifth was added at 5c's adversarial review: AUTH-34's single-flight fetch is shared, so it carries
-// no caller signal and each caller instead races its own wait against its own `AbortSignal`. That rests
-// on `AbortController`/`AbortSignal` listener add-and-remove semantics and on `Promise.race` settling
-// order, both of which Bun implements independently of Node. A divergence here does not throw -- it
-// either hangs a caller that aborted or rejects one that did not.
+// A fifth was added at 5c's adversarial review and expanded for #132: AUTH-34's single-flight fetch
+// is shared, so each fetch owns its own `AbortController` (aborted on the default 30 s timeout or
+// when the last waiting caller leaves) while each caller races its own wait against its own
+// `AbortSignal`, and an `AsyncLocalStorage` guard rejects sync and async re-entry into the same
+// cache. All three rest on Node's `AsyncLocalStorage`, `AbortController`/`AbortSignal` listener
+// add-and-remove semantics, timer teardown, and `Promise.race` settling order, each of which Bun
+// implements independently of Node.
 //
 // The listener ACCOUNTING that shape depends on is asserted here rather than in `bearer-cache.test.ts`
 // for two reasons: `node:events`' `getEventListeners` is the only portable way to count listeners on
@@ -39,12 +41,17 @@ import assert from 'node:assert/strict';
 import {getEventListeners} from 'node:events';
 import {describe, it} from 'node:test';
 import {
+  AuthResolutionError,
   BasicCredential,
   CancellationError,
+  PipelineBuilder,
   Request,
+  RequestOptions,
+  TransportFailureError,
   authStep,
   createAuthDescriptor,
   createAuthRequirement,
+  isTimeoutSignal,
 } from '@dexpace/core';
 import {basicHandler} from '../../packages/core/dist/auth/basic.js';
 import {BearerTokenCache} from '../../packages/core/dist/auth/bearer-cache.js';
@@ -344,5 +351,184 @@ describe('single-flight cancellation over Node AbortSignal (AUTH-34)', () => {
     release(createBearerToken('t1', 10_000));
     assert.equal((await patient).token, 't1');
     assert.equal(invocations, 1);
+  });
+
+  it('aborts the provider signal and frees the slot when the last waiting caller aborts', async () => {
+    const cache = new BearerTokenCache();
+    let providerSignal;
+    let calls = 0;
+    const provider = signal => {
+      calls += 1;
+      if (calls === 1) {
+        providerSignal = signal;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(createBearerToken('recovered', 10_000));
+    };
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const first = cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: c1.signal,
+    });
+    const second = cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: c2.signal,
+    });
+
+    c1.abort(new Error('first cancelled'));
+    await assert.rejects(first, CancellationError);
+    assert.equal(providerSignal.aborted, false);
+
+    c2.abort(new Error('second cancelled'));
+    await assert.rejects(second, CancellationError);
+    assert.equal(providerSignal.aborted, true);
+    assert.equal(getEventListeners(c1.signal, 'abort').length, 0);
+    assert.equal(getEventListeners(c2.signal, 'abort').length, 0);
+
+    const next = await cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: undefined,
+    });
+    assert.equal(next.token, 'recovered');
+    assert.equal(calls, 2);
+  });
+});
+
+describe('re-entry guard and hung-fetch timeout on Node (AUTH-34/AUTH-35, #132)', () => {
+  const oauthTiers = {
+    client: createAuthDescriptor([createAuthRequirement('OAUTH2')]),
+  };
+
+  it('rejects sync and async re-entry through Node AsyncLocalStorage without overflowing or deadlocking', async () => {
+    let mode = 'sync';
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const client = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: async () => {
+                if (mode === 'sync') {
+                  return client
+                    .send(aRequest('https://example.com/token'))
+                    .then(() => createBearerToken('never', 100_000));
+                }
+                if (mode === 'async') {
+                  await new Promise(resolve => {
+                    setTimeout(resolve, 10);
+                  });
+                  await client.send(aRequest('https://example.com/token'));
+                  return createBearerToken('never', 100_000);
+                }
+                return createBearerToken('ok', 100_000);
+              },
+            },
+          },
+          tiers: oauthTiers,
+          clock: {now: () => 0},
+        }),
+      )
+      .build();
+
+    await assert.rejects(client.send(aRequest()), error => {
+      assert.ok(error instanceof AuthResolutionError);
+      assert.match(error.message, /NO_AUTH/u);
+      return true;
+    });
+
+    mode = 'async';
+    await assert.rejects(client.send(aRequest()), error => {
+      assert.ok(error instanceof AuthResolutionError);
+      assert.match(error.message, /NO_AUTH/u);
+      return true;
+    });
+
+    mode = 'ok';
+    const res = await client.send(aRequest());
+    assert.equal(res.status.code, 200);
+    assert.equal(
+      transport.calls[0].request.headers.get('Authorization'),
+      'Bearer ok',
+    );
+  });
+
+  it('allows a token provider to call the same client with a per-call NO_AUTH override', async () => {
+    const transport = new FakeTransport([
+      countingResponse(200).response,
+      countingResponse(200).response,
+    ]);
+    const noAuth = RequestOptions.newBuilder()
+      .auth(createAuthDescriptor([createAuthRequirement('NO_AUTH')]))
+      .build();
+    const client = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: async signal => {
+                const tokenRes = await client.send(
+                  aRequest('https://auth.example.com/token'),
+                  noAuth,
+                  signal,
+                );
+                await tokenRes.close();
+                return createBearerToken('via-no-auth', 100_000);
+              },
+            },
+          },
+          tiers: oauthTiers,
+          clock: {now: () => 0},
+        }),
+      )
+      .build();
+
+    const response = await client.send(aRequest('https://api.example.com/v1'));
+    assert.equal(response.status.code, 200);
+    assert.equal(
+      transport.calls[0].request.headers.get('Authorization'),
+      undefined,
+    );
+    assert.equal(
+      transport.calls[1].request.headers.get('Authorization'),
+      'Bearer via-no-auth',
+    );
+  });
+
+  it('times out a hung fetch on real Node timers, aborts its signal with TimeoutError, and frees the slot', async () => {
+    const cache = new BearerTokenCache({fetchTimeoutMs: 40});
+    let calls = 0;
+    let hungSignal;
+    const provider = signal => {
+      calls += 1;
+      if (calls === 1) {
+        hungSignal = signal;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(createBearerToken('after-timeout', 10_000));
+    };
+
+    await assert.rejects(
+      cache.stamp({provider, marginMs: 0, nowMs: 0, signal: undefined}),
+      TransportFailureError,
+    );
+    assert.equal(hungSignal.aborted, true);
+    assert.equal(isTimeoutSignal(hungSignal), true);
+
+    const recovered = await cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: undefined,
+    });
+    assert.equal(recovered.token, 'after-timeout');
+    assert.equal(calls, 2);
   });
 });

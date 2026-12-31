@@ -83,7 +83,9 @@ export function authStep(settings: AuthStepSettings): StepDescriptor;
 export interface AuthStepSettings {
     readonly bearerMarginMs?: number | undefined;
     readonly challengeHook?: ChallengeHook | undefined;
-    readonly clock?: Pick<Clock, 'now'> | undefined;
+    readonly clock?: (Pick<Clock, 'now'> & {
+        readonly sleep?: Clock['sleep'] | undefined;
+    }) | undefined;
     readonly credentials: AuthCredentialSet;
     readonly tiers: AuthTiers;
 }
@@ -1475,7 +1477,7 @@ export interface SuppressedErrorLike extends Error {
 export function toHttpError(response: Response_2): Promise<HttpStatusError | null>;
 
 // @public
-export type TokenProvider = () => Promise<BearerToken>;
+export type TokenProvider = (signal?: AbortSignal) => Promise<BearerToken>;
 
 // @public
 export interface Tracer {

@@ -193,20 +193,21 @@ export interface AuthStepSettings {
    */
   readonly bearerMarginMs?: number | undefined;
   /**
-   * Wall-clock source for bearer expiry evaluation, injected so the three-zone policy is testable
-   * through the step and not only through the cache directly. Reading `Date.now()` inside the cache
-   * would be a second, uncontrollable clock — `bearer-cache.ts` takes an injected `nowMs` precisely so
-   * its one caller can supply a controllable one, and this is that caller.
+   * Clock source for bearer expiry evaluation (`now`) and optionally for the bearer token fetch
+   * timeout (`sleep`), injected so both the three-zone policy and hung-fetch timeouts are testable
+   * deterministically through the step. Reading `Date.now()` inside the cache would be a second,
+   * uncontrollable clock — `bearer-cache.ts` takes an injected `nowMs` precisely so its one caller
+   * can supply a controllable one, and this is that caller.
    *
-   * Typed as the `now()` half of {@link Clock}, not a bare `() => number` and not the whole `Clock`:
-   * `RetryStepOptions.clock` is a full `Clock`, and one instance has to satisfy both slots or a
-   * caller who fakes time for retry and forgets auth gets two clocks disagreeing inside one pipeline.
-   * Narrowing to the member actually used means no caller has to implement `monotonic`/`sleep` for a
-   * step that never sleeps.
+   * `sleep` stays optional so callers supplying `{now: () => ...}` do not have to implement a timer,
+   * while a full {@link Clock} shared with `RetryStepOptions.clock` drives both expiry and the
+   * 30-second bearer fetch timeout from one clock.
    *
-   * @defaultValue a `now()` reading `Date.now()`
+   * @defaultValue `{now: Date.now, sleep: defaultClock.sleep}`
    */
-  readonly clock?: Pick<Clock, 'now'> | undefined;
+  readonly clock?:
+    | (Pick<Clock, 'now'> & {readonly sleep?: Clock['sleep'] | undefined})
+    | undefined;
 }
 
 /**
@@ -745,9 +746,12 @@ async function handleChallenge(drive: ChallengeDrive): Promise<Response> {
  *   so a hook that downgrades the scheme fails here rather than on the wire.
  *   Recover by fixing the endpoint's scheme; retrying will not help.
  * @throws AuthResolutionError — as a rejected promise — when the selected tier lists no scheme with a
- *   matching configured credential (AUTH-6; AUTH-4 governs only WHICH tier is selected), or when the
- *   token provider returns a null or already-expired token (AUTH-35). The first is a configuration
- *   fault; the second is transient and the next request retries the fetch.
+ *   matching configured credential (AUTH-6; AUTH-4 governs only WHICH tier is selected), when the
+ *   token provider returns a null or already-expired token (AUTH-35), or when a token provider
+ *   re-enters its own client without a per-call `NO_AUTH` override. The first and third are
+ *   configuration faults; the second is transient and the next request retries the fetch.
+ * @throws TransportFailureError — as a rejected promise — when a `TokenProvider` exceeds the cache's
+ *   default 30-second fetch timeout.
  * @throws HeaderValidationError — as a rejected promise — when the credential material will not fit in
  *   a header value: a `TokenProvider` yielding a token with a control character passes AUTH-9's
  *   non-blank check but fails HTTP-18's outbound grammar at the write.
@@ -762,7 +766,7 @@ async function handleChallenge(drive: ChallengeDrive): Promise<Response> {
  * ```ts
  * const runtime = new PipelineBuilder(transport)
  *   .append(authStep({
- *     credentials: {bearer: {provider: () => fetchToken({signal: AbortSignal.timeout(5_000)})}},
+ *     credentials: {bearer: {provider: signal => fetchToken({signal})}},
  *     tiers: {client: createAuthDescriptor([createAuthRequirement('OAUTH2')])},
  *   }))
  *   .build();
@@ -774,7 +778,9 @@ export function authStep(settings: AuthStepSettings): StepDescriptor {
   // Built ONCE per installed step, not per request. The bearer cache is the one piece of shared
   // mutable state, and sharing it across calls is the point -- AUTH-34's single-flight coalescing only
   // works if concurrent calls meet at the same instance.
-  const bearerCache = new BearerTokenCache();
+  const bearerCache = new BearerTokenCache({
+    sleep: settings.clock?.sleep?.bind(settings.clock),
+  });
   const availableSchemes = availableSchemesOf(settings.credentials);
   const composing = composingHandler(buildHandlers(settings.credentials));
   validateMarginMs('authStep bearerMarginMs', settings.bearerMarginMs);

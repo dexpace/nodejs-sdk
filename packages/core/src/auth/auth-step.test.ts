@@ -32,8 +32,11 @@ import {Request} from '../http/request.js';
 import {RequestOptions} from '../http/request-options.js';
 import {Response} from '../http/response.js';
 import {Status} from '../http/status.js';
+import {TransportFailureError} from '../io/errors.js';
+import {PipelineBuilder} from '../pipeline/builder.js';
 import {Cursor} from '../pipeline/cursor.js';
-import type {Transport} from '../seams/transport.js';
+import type {Runtime} from '../pipeline/runtime.js';
+import {isTimeoutSignal, type Transport} from '../seams/transport.js';
 import type {StepDescriptor} from '../pipeline/step.js';
 import {CROSS_ORIGIN_MARKER_HEADER} from '../redirect/cross-origin.js';
 import type {SuppressedErrorLike} from '../suppress.js';
@@ -1408,9 +1411,9 @@ describe('authStep: the call signal', () => {
     expect(observed).toBe(controller.signal);
   });
 
-  // There is deliberately no "the provider is not given the call signal" test any more: after M6,
-  // `TokenProvider` is `() => Promise<BearerToken>` and has no parameter to populate, so the property
-  // is structural. A test for it would only be exercising the type checker.
+  // `TokenProvider` receives a fetch-scoped AbortSignal rather than any single caller's raw signal
+  // (see the `#132` suite below): aborting one coalesced caller leaves the fetch running for other
+  // waiters, while aborting the last waiter or hitting the 30 s fetch timeout aborts the fetch signal.
 });
 
 describe('authStep: a failing release never masks the primary error (RECOV-12)', () => {
@@ -1751,5 +1754,287 @@ describe('authStep: cancellation (AUTH-30)', () => {
 
     expect(response.status.code).toBe(401); // surfaced open, like every other no-replay outcome
     expect(transport.sendCount).toBe(1);
+  });
+});
+
+describe('authStep: re-entrant token provider (AUTH-34/AUTH-35, #132)', () => {
+  test('sync re-entry through the same client throws AuthResolutionError instead of overflowing the stack', async () => {
+    let shouldReenter = true;
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const client: Runtime = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: () => {
+                if (shouldReenter) {
+                  return client
+                    .send(aRequest('https://example.com/token'))
+                    .then(() => createBearerToken('never', 100_000));
+                }
+                return Promise.resolve(createBearerToken('recovered', 100_000));
+              },
+            },
+          },
+          tiers: tiersFor('OAUTH2'),
+          clock: {now: () => 0},
+        }),
+      )
+      .build();
+
+    const error = await rejectionOf(client.send(aRequest()));
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+    expect((error as Error).message).toContain('NO_AUTH');
+
+    // The failed re-entrant fetch did not poison the cache slot for later calls.
+    shouldReenter = false;
+    const response = await client.send(aRequest());
+    expect(response.status.code).toBe(200);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'Bearer recovered',
+    );
+  });
+});
+
+describe('authStep: async and 401 re-entrant token provider (AUTH-34/AUTH-35, #132)', () => {
+  test('async re-entry through the same client fails promptly with AuthResolutionError instead of deadlocking', async () => {
+    let shouldReenter = true;
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const client: Runtime = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: async () => {
+                if (shouldReenter) {
+                  await Promise.resolve();
+                  await client.send(aRequest('https://example.com/token'));
+                  return createBearerToken('never', 100_000);
+                }
+                return createBearerToken('recovered', 100_000);
+              },
+            },
+          },
+          tiers: tiersFor('OAUTH2'),
+          clock: {now: () => 0},
+        }),
+      )
+      .build();
+
+    const error = await Promise.race([
+      rejectionOf(client.send(aRequest())),
+      new Promise<string>(resolve => {
+        setTimeout(() => {
+          resolve('DEADLOCKED');
+        }, 200);
+      }),
+    ]);
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+    expect((error as Error).message).toContain('NO_AUTH');
+
+    // Later calls recover cleanly.
+    shouldReenter = false;
+    const response = await client.send(aRequest());
+    expect(response.status.code).toBe(200);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'Bearer recovered',
+    );
+  });
+});
+
+describe('authStep: re-entry during 401 refresh and NO_AUTH pattern (#132)', () => {
+  test('re-entry during a 401 refresh closes the challenge response and rejects with AuthResolutionError', async () => {
+    const challenged = challengeResponse(
+      401,
+      'WWW-Authenticate',
+      'Bearer realm="x"',
+    );
+    const transport = new FakeTransport([challenged.response]);
+    let calls = 0;
+    const client: Runtime = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: async () => {
+                calls += 1;
+                if (calls === 1) return createBearerToken('initial', 100_000);
+                await Promise.resolve();
+                await client.send(aRequest('https://example.com/refresh'));
+                return createBearerToken('never', 100_000);
+              },
+            },
+          },
+          tiers: tiersFor('OAUTH2'),
+          clock: {now: () => 0},
+        }),
+      )
+      .build();
+
+    const error = await rejectionOf(client.send(aRequest()));
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+    expect(challenged.cancelCount()).toBe(1);
+  });
+});
+
+describe('authStep: fetching tokens through the same client with NO_AUTH (#132)', () => {
+  test('calling the token endpoint through the SAME client with per-call NO_AUTH succeeds cleanly', async () => {
+    const tokenResponse = countingResponse(200);
+    const apiResponse = countingResponse(200);
+    const transport = new FakeTransport([
+      tokenResponse.response,
+      apiResponse.response,
+    ]);
+    const noAuth = RequestOptions.newBuilder()
+      .auth(createAuthDescriptor([createAuthRequirement('NO_AUTH')]))
+      .build();
+
+    let receivedSignal: AbortSignal | undefined;
+    const client: Runtime = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: async signal => {
+                receivedSignal = signal;
+                const res = await client.send(
+                  aRequest('https://auth.example.com/oauth/token'),
+                  noAuth,
+                  signal,
+                );
+                await res.close();
+                return createBearerToken('minted-via-same-client', 100_000);
+              },
+            },
+          },
+          tiers: tiersFor('OAUTH2'),
+          clock: {now: () => 0},
+        }),
+      )
+      .build();
+
+    const response = await client.send(aRequest('https://api.example.com/v1'));
+
+    expect(response).toBe(apiResponse.response);
+    expect(receivedSignal).toBeDefined();
+    expect(transport.calls).toHaveLength(2);
+    expect(transport.calls[0]?.request.url.href).toBe(
+      'https://auth.example.com/oauth/token',
+    );
+    expect(
+      transport.calls[0]?.request.headers.get('Authorization'),
+    ).toBeUndefined();
+    expect(transport.calls[1]?.request.headers.get('Authorization')).toBe(
+      'Bearer minted-via-same-client',
+    );
+  });
+});
+
+describe('authStep: hung token fetch abort recovery (AUTH-34, #132)', () => {
+  test('aborting the sole caller on a hung token fetch frees the slot for later calls', async () => {
+    let calls = 0;
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const client = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: () => {
+                calls += 1;
+                if (calls === 1) return new Promise<never>(() => undefined);
+                return Promise.resolve(createBearerToken('fresh', 100_000));
+              },
+            },
+          },
+          tiers: tiersFor('OAUTH2'),
+          clock: {now: () => 0},
+        }),
+      )
+      .build();
+
+    const ac = new AbortController();
+    const first = client.send(aRequest(), undefined, ac.signal);
+    ac.abort(new Error('caller gave up'));
+    const {CancellationError} = await import('../seams/transport.js');
+    expect(await rejectionOf(first)).toBeInstanceOf(CancellationError);
+
+    const second = await Promise.race([
+      client.send(aRequest()),
+      new Promise<string>(resolve => {
+        setTimeout(() => {
+          resolve('BLOCKED');
+        }, 200);
+      }),
+    ]);
+
+    expect(second).not.toBe('BLOCKED');
+    expect(calls).toBe(2);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'Bearer fresh',
+    );
+  });
+});
+
+describe('authStep: hung token fetch timeout via Clock.sleep (AUTH-34, #132)', () => {
+  test('hung token fetch times out via injected Clock.sleep, aborts provider signal, and frees the slot', async () => {
+    const sleepResolvers: (() => void)[] = [];
+    const sleepDurations: number[] = [];
+    const transport = new FakeTransport([countingResponse(200).response]);
+    let calls = 0;
+    let hungSignal: AbortSignal | undefined;
+    const client = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            bearer: {
+              provider: signal => {
+                calls += 1;
+                if (calls === 1) {
+                  hungSignal = signal;
+                  return new Promise<never>(() => undefined);
+                }
+                return Promise.resolve(createBearerToken('recovered', 100_000));
+              },
+            },
+          },
+          tiers: tiersFor('OAUTH2'),
+          clock: {
+            now: () => 0,
+            sleep: (ms, signal) => {
+              sleepDurations.push(ms);
+              return new Promise<void>((resolve, reject) => {
+                const onAbort = (): void => {
+                  reject(new Error('sleep aborted'));
+                };
+                signal?.addEventListener('abort', onAbort, {once: true});
+                sleepResolvers.push(() => {
+                  signal?.removeEventListener('abort', onAbort);
+                  resolve();
+                });
+              });
+            },
+          },
+        }),
+      )
+      .build();
+
+    const first = client.send(aRequest());
+    expect(sleepDurations).toEqual([30_000]);
+
+    sleepResolvers[0]?.();
+    const error = await rejectionOf(first);
+    expect(error).toBeInstanceOf(TransportFailureError);
+    expect(hungSignal?.aborted).toBe(true);
+    expect(hungSignal !== undefined && isTimeoutSignal(hungSignal)).toBe(true);
+
+    // Slot is free; next call succeeds.
+    const response = await client.send(aRequest());
+    expect(response.status.code).toBe(200);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'Bearer recovered',
+    );
   });
 });
