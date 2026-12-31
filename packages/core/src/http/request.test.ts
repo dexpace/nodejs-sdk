@@ -108,14 +108,84 @@ describe('URL equality (HTTP-46)', () => {
   });
 });
 
-describe('malformed URL (HTTP-47)', () => {
-  test('throws UrlConstructionError naming the offending input', () => {
+describe('malformed URL and userinfo rejection (HTTP-47, #191)', () => {
+  test('throws UrlConstructionError naming non-secret malformed inputs', () => {
     expect(() => Request.newBuilder().url('::bad').build()).toThrow(
       UrlConstructionError,
     );
+    expect(() => Request.newBuilder().url('::bad')).toThrow('::bad');
     expect(() => Request.newBuilder().url('relative/path').build()).toThrow(
       UrlConstructionError,
     );
+    expect(() => Request.newBuilder().url('relative/path')).toThrow(
+      'relative/path',
+    );
+  });
+
+  test('redacts query, fragment, and userinfo from malformed URL error messages', () => {
+    for (const [input, secrets] of [
+      ['relative/path?api_key=SECRET', ['SECRET', 'api_key']],
+      ['relative/path#access_token=SECRET', ['SECRET', 'access_token']],
+      [
+        'https://user:PASSWORD@bad host/x?api_key=SECRET#frag=S2',
+        ['user', 'PASSWORD', 'SECRET', 'S2'],
+      ],
+      [
+        'myapp://user:PASSWORD@bad host/x?code=SECRET',
+        ['user', 'PASSWORD', 'SECRET'],
+      ],
+    ] as const) {
+      let caught: unknown;
+      try {
+        Request.newBuilder().url(input);
+      } catch (e: unknown) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(UrlConstructionError);
+      const err = caught as UrlConstructionError;
+      for (const secret of secrets) {
+        expect(err.message).not.toContain(secret);
+      }
+      expect(err.cause).toBeUndefined();
+    }
+  });
+});
+
+describe('userinfo rejection (#191)', () => {
+  test('rejects URLs containing userinfo with a redacted UrlConstructionError', () => {
+    const cases: readonly (readonly [string | URL, readonly string[]])[] = [
+      [
+        'https://alice:PASSWORD@example.com/path?api_key=SECRET',
+        ['alice', 'PASSWORD', 'SECRET'],
+      ],
+      [
+        new URL(
+          'https://alice:PASSWORD@example.com/path?api_key=SECRET#tok=S2',
+        ),
+        ['alice', 'PASSWORD', 'SECRET', 'S2'],
+      ],
+      ['https://alice@example.com/path', ['alice']],
+      ['https://:PASSWORD@example.com/path', ['PASSWORD']],
+      [
+        'myapp://alice:PASSWORD@callback?code=SECRET',
+        ['alice', 'PASSWORD', 'SECRET'],
+      ],
+    ];
+
+    for (const [input, secrets] of cases) {
+      let caught: unknown;
+      try {
+        Request.newBuilder().url(input);
+      } catch (e: unknown) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(UrlConstructionError);
+      const err = caught as UrlConstructionError;
+      for (const secret of secrets) {
+        expect(err.message).not.toContain(secret);
+      }
+      expect(err.cause).toBeUndefined();
+    }
   });
 });
 

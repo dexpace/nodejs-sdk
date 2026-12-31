@@ -42,6 +42,15 @@ function echo(req: IncomingMessage, res: ServerResponse, url: URL): void {
   );
 }
 
+function sendRedirect(
+  res: ServerResponse,
+  status: number,
+  location: string,
+): void {
+  res.writeHead(status, {location});
+  res.end();
+}
+
 /** The routes shared by both origins. `crossOrigin` is the OTHER origin, for the two-hop redirect. */
 function route(
   req: IncomingMessage,
@@ -88,12 +97,10 @@ function route(
       return;
     }
     case '/redirect-same-origin':
-      res.writeHead(302, {location: '/echo'});
-      res.end();
+      sendRedirect(res, 302, '/echo');
       return;
     case '/redirect-cross-origin':
-      res.writeHead(302, {location: `${crossOrigin}/echo`});
-      res.end();
+      sendRedirect(res, 302, `${crossOrigin}/echo`);
       return;
     case '/redirect-secret-target': {
       // A method-preserving 307 whose Location carries a credential-shaped query value, echoed back
@@ -101,10 +108,16 @@ function route(
       // XCUT-19's rejected-redirect row needs the secret in the redirect TARGET specifically: that is
       // the URL `NonReplayableBodyError` names, and the seed URL alone never reaches that message.
       const secret = url.searchParams.get('secret') ?? 'secret';
-      res.writeHead(307, {location: `/echo?access_token=${secret}`});
-      res.end();
+      sendRedirect(res, 307, `/echo?access_token=${secret}`);
       return;
     }
+    case '/redirect-unfollowed-location':
+      sendRedirect(
+        res,
+        302,
+        url.searchParams.get('target') ?? 'myapp://callback?code=SECRET',
+      );
+      return;
     case '/fail-500':
       res.writeHead(500, {'content-type': 'text/plain'});
       res.end('server error');

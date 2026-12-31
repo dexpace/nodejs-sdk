@@ -11,19 +11,26 @@
 //     running on a later one, and Bun's suite passed over it for nine phases.
 import assert from 'node:assert/strict';
 import {describe, it} from 'node:test';
+import {inspect} from 'node:util';
 import {
+  Headers,
+  NOOP_LOGGER,
   NOOP_SPAN,
   PipelineBuilder,
   Protocol,
   Request,
   Response,
   Status,
+  UrlConstructionError,
   activateSpan,
   activateSpanForCorrelation,
+  buildRequest,
   createInstrumentationBundle,
   createLogger,
   getActiveSpan,
   loggingStep,
+  redirectStep,
+  setGlobalLogger,
 } from '@dexpace/core';
 
 describe('observability on Node.js native runtime floor', () => {
@@ -202,5 +209,132 @@ describe('async context after Runtime.send on Node.js (OBS-22, OBS-23, OBS-29)',
       operationSpans.map(span => span.ended),
       [1, 1],
     );
+  });
+});
+
+function assertNoSecretInRecords(records, secrets) {
+  for (const record of records) {
+    for (const value of Object.values(record)) {
+      const text = String(value);
+      for (const secret of secrets) {
+        assert.equal(
+          text.includes(secret),
+          false,
+          `expected ${secret} not to appear in field value: ${text}`,
+        );
+      }
+    }
+  }
+}
+
+describe('URL secret redaction on Node.js (OBS-11, OBS-12, OBS-16, REDIR-28, #191)', () => {
+  it('UrlConstructionError never leaks secrets through message or util.inspect on Node', () => {
+    // Node's native `new URL()` TypeError attaches the raw string as an enumerable `input` property
+    // that `util.inspect()` prints when chained as `cause` (unlike Bun, which puts it in `message`).
+    const calls = [
+      () =>
+        Request.newBuilder().url(
+          'https://alice:PASSWORD@bad host/x?api_key=SECRET#tok=S2',
+        ),
+      () => Request.newBuilder().url('relative/path?api_key=SECRET'),
+      () =>
+        Request.newBuilder().url(
+          'https://alice:PASSWORD@example.com/path?api_key=SECRET',
+        ),
+      () =>
+        buildRequest('https://alice:PASSWORD@bad host/x?api_key=SECRET', {
+          method: 'GET',
+          pathTemplate: '/p',
+        }),
+      () =>
+        buildRequest('https://example.com/api?api_key=SECRET#access_token=S2', {
+          method: 'GET',
+          pathTemplate: '/p',
+        }),
+    ];
+
+    for (const invoke of calls) {
+      let caught;
+      try {
+        invoke();
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof UrlConstructionError);
+      const rendered = `${caught.message}\n${inspect(caught)}`;
+      for (const secret of ['alice', 'PASSWORD', 'SECRET', 'S2']) {
+        assert.equal(
+          rendered.includes(secret),
+          false,
+          `expected ${secret} to be redacted from: ${rendered}`,
+        );
+      }
+    }
+  });
+
+  it('redirectStep and loggingStep never log secrets from unfollowed Location headers on Node', async () => {
+    const cases = [
+      [
+        'myapp://callback?code=SECRET',
+        'myapp:',
+        ['callback', 'code', 'SECRET'],
+      ],
+      [
+        'https://alice:PASSWORD@bad host/x?token=SECRET',
+        'https://***@bad host/x?***',
+        ['alice', 'PASSWORD', 'token', 'SECRET'],
+      ],
+      [
+        'https://alice:PASSWORD@bad host/x',
+        'https://***@bad host/x',
+        ['alice', 'PASSWORD'],
+      ],
+    ];
+
+    for (const [location, expected, secrets] of cases) {
+      const emitted = [];
+      const logger = createLogger((_level, fields) => {
+        emitted.push(Object.fromEntries(fields));
+      });
+      setGlobalLogger(logger);
+      try {
+        const transport = {
+          send: async request =>
+            Response.newBuilder()
+              .request(request)
+              .protocol(Protocol.HTTP_1_1)
+              .status(Status.of(302))
+              .headers(
+                Headers.newBuilder().setInbound('Location', location).build(),
+              )
+              .body(null)
+              .build(),
+          close: async () => undefined,
+        };
+        const runtime = new PipelineBuilder(transport)
+          .append(redirectStep())
+          .append(loggingStep({logger, granularity: 'headers'}))
+          .build();
+
+        await runtime.send(
+          Request.newBuilder().url('https://example.com/start').build(),
+        );
+
+        const httpResp = emitted.find(
+          e =>
+            e.event === 'http.response' &&
+            e['http.response.status_code'] === 302,
+        );
+        const malformed = emitted.find(
+          e => e.event === 'http.redirect.malformedLocation',
+        );
+        assert.equal(httpResp?.['http.response.header.location'], expected);
+        assert.equal(malformed?.location, expected);
+        assert.equal('location.raw' in (malformed ?? {}), false);
+        assertNoSecretInRecords(emitted, secrets);
+      } finally {
+        setGlobalLogger(NOOP_LOGGER);
+      }
+    }
   });
 });

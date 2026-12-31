@@ -7,6 +7,7 @@ import type {QueryParams} from '../http/query-params.js';
 import type {Method} from '../http/method.js';
 import {UrlConstructionError, DexpaceError} from '../http/errors.js';
 import {encodeRfc3986Component, hasLoneSurrogate} from '../http/rfc3986.js';
+import {redactUrl, redactUrlValue} from '../observability/redaction.js';
 
 /**
  * Thrown when `buildRequest()` cannot assemble a request from its descriptor: a `{name}`
@@ -80,21 +81,23 @@ function parseBaseUrl(baseUrl: string | URL): URL {
   if (baseUrl instanceof URL) return new URL(baseUrl.href);
   try {
     return new URL(baseUrl);
-  } catch (e: unknown) {
+  } catch {
     throw new UrlConstructionError(
-      `malformed or non-absolute base URL: ${baseUrl}`,
-      {
-        cause: e,
-      },
+      `malformed or non-absolute base URL: ${redactUrlValue(baseUrl)}`,
     );
   }
 }
 
 function normalizeBaseUrl(baseUrl: string | URL): URL {
   const parsed = parseBaseUrl(baseUrl);
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new UrlConstructionError(
+      `base URL must not include userinfo: ${redactUrl(parsed)}`,
+    );
+  }
   if (parsed.hash !== '') {
     throw new UrlConstructionError(
-      `base URL must not include a fragment: ${parsed.href}`,
+      `base URL must not include a fragment: ${redactUrl(parsed)}`,
     );
   }
   return parsed;
@@ -184,8 +187,8 @@ function composeQuery(
  * `pathParams` (a name inherited from `Object.prototype` does not count as supplied), or a supplied
  * value is a dot segment (`.`/`..`), or a supplied value carries an unpaired surrogate — fix the
  * descriptor; no request was assembled.
- * @throws {@link UrlConstructionError} when `baseUrl` is malformed, non-absolute, or carries a
- * fragment — supply a clean absolute base URL.
+ * @throws {@link UrlConstructionError} when `baseUrl` is malformed, non-absolute, carries
+ * userinfo, or carries a fragment — supply a clean absolute base URL.
  * @throws {@link RequestBodyNotAllowedError} when the descriptor pairs a body with GET, HEAD, TRACE
  * or CONNECT (HTTP-7). Assembly ends at `Request.Builder.build()`, so that builder's validation is
  * this function's validation.

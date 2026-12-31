@@ -53,9 +53,12 @@ async function decideOrClose(
  * carrying a reason. Both fire alongside `http.redirect.rejected`, which says only THAT the hop
  * stopped.
  *
- * The malformed-Location event logs the header **raw**, unredacted -- REDIR-28's own carve-out:
- * the value failed to parse into a URL, so `redactUrl` has nothing to key off, and a port receiving
- * credential-bearing malformed Location values inherits that exposure knowingly.
+ * Deliberate deviation from REDIR-28's raw-Location carve-out (recorded in `docs/deviations.md`):
+ * unfollowed `Location` headers include valid non-`http:`/`https:` URIs such as OAuth app callbacks
+ * (`myapp://callback?code=...`) and malformed absolute URLs with embedded credentials, so this
+ * event passes the header through `redactHeaderValue('location', ...)` — scheme-only for non-HTTP
+ * schemes, masked userinfo and stripped query/fragment for unparseable values — rather than
+ * logging `location.raw` verbatim (#191).
  */
 function emitStopReason(stop: {
   readonly reason: RedirectStopReason;
@@ -80,7 +83,7 @@ function emitStopReason(stop: {
         .atLevel('warning')
         .event('http.redirect.malformedLocation')
         .field('url.full', redactUrl(request.url))
-        .field('location.raw', rawLocation ?? '')
+        .field('location', redactHeaderValue('location', rawLocation ?? ''))
         .emit();
     }
   } catch {

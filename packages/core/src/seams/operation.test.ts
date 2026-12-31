@@ -104,6 +104,61 @@ describe('SEAM-27: base-URL composition rules', () => {
   });
 });
 
+describe('SEAM-27 (#191): base-URL redaction and userinfo rejection', () => {
+  test('a malformed base is rejected without leaking secrets (#191)', () => {
+    let caught: unknown;
+    try {
+      buildRequest('https://user:PASSWORD@bad host/api?api_key=SECRET', {
+        method: 'GET',
+        pathTemplate: '/pets',
+      });
+    } catch (e: unknown) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(UrlConstructionError);
+    const err = caught as UrlConstructionError;
+    expect(err.message).not.toContain('user');
+    expect(err.message).not.toContain('PASSWORD');
+    expect(err.message).not.toContain('SECRET');
+    expect(err.cause).toBeUndefined();
+  });
+
+  test('a fragment-bearing base redacts secrets in UrlConstructionError (#191)', () => {
+    let caught: unknown;
+    try {
+      buildRequest(
+        'https://example.com/api?api_key=SECRET#access_token=FRAGSECRET',
+        {method: 'GET', pathTemplate: '/pets'},
+      );
+    } catch (e: unknown) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(UrlConstructionError);
+    const err = caught as UrlConstructionError;
+    expect(err.message).not.toContain('SECRET');
+    expect(err.message).not.toContain('FRAGSECRET');
+  });
+
+  test('a base URL carrying userinfo is rejected with a redacted UrlConstructionError (#191)', () => {
+    for (const input of [
+      'https://alice:PASSWORD@api.example.com/v1?api_key=SECRET',
+      new URL('https://alice:PASSWORD@api.example.com/v1?api_key=SECRET'),
+    ]) {
+      let caught: unknown;
+      try {
+        buildRequest(input, {method: 'GET', pathTemplate: '/pets'});
+      } catch (e: unknown) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(UrlConstructionError);
+      const err = caught as UrlConstructionError;
+      expect(err.message).not.toContain('alice');
+      expect(err.message).not.toContain('PASSWORD');
+      expect(err.message).not.toContain('SECRET');
+    }
+  });
+});
+
 import {stringBody} from '../body/simple-bodies.js';
 
 describe('operation headers and body projections are threaded through', () => {

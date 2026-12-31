@@ -49,8 +49,100 @@ function hasHashDelimiter(input: URL | string): boolean {
   return raw.includes('#');
 }
 
+const HTTP_SCHEMES: ReadonlySet<string> = new Set(['http:', 'https:']);
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isSchemeContinuation(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2b || // +
+    code === 0x2d || // -
+    code === 0x2e // .
+  );
+}
+
+function extractLeadingScheme(
+  head: string,
+): {readonly scheme: string; readonly colonIndex: number} | undefined {
+  let i = 0;
+  while (i < head.length && head.charCodeAt(i) <= 0x20) i += 1;
+  let scheme = '';
+  for (; i < head.length; i += 1) {
+    const code = head.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) continue;
+    if (code === 0x3a) {
+      return scheme.length > 0
+        ? {scheme: `${scheme.toLowerCase()}:`, colonIndex: i}
+        : undefined;
+    }
+    const valid =
+      scheme.length === 0 ? isAsciiAlpha(code) : isSchemeContinuation(code);
+    if (!valid) return undefined;
+    scheme += head.charAt(i);
+  }
+  return undefined;
+}
+
+function firstQueryOrFragmentIndex(value: string): number {
+  const qIdx = value.indexOf('?');
+  const hIdx = value.indexOf('#');
+  if (qIdx === -1) return hIdx;
+  if (hIdx === -1) return qIdx;
+  return Math.min(qIdx, hIdx);
+}
+
+function maskUnparseableUserinfo(
+  head: string,
+  schemeInfo:
+    {readonly scheme: string; readonly colonIndex: number} | undefined,
+): string {
+  const atIdx = head.lastIndexOf('@');
+  if (atIdx === -1) return head;
+  let prefix = '';
+  if (schemeInfo !== undefined) {
+    const afterColon = schemeInfo.colonIndex + 1;
+    const prefixEnd = head.startsWith('//', afterColon)
+      ? afterColon + 2
+      : afterColon;
+    prefix = head.slice(0, prefixEnd);
+  } else if (head.startsWith('//')) {
+    prefix = '//';
+  }
+  return `${prefix}***@${head.slice(atIdx + 1)}`;
+}
+
+function isUrlTokenStop(code: number): boolean {
+  return (
+    code <= 0x20 ||
+    code === 0x22 || // "
+    code === 0x27 || // '
+    code === 0x3c || // <
+    code === 0x3e || // >
+    code === 0x60 // `
+  );
+}
+
+function findSchemeStart(text: string, sepIdx: number): number {
+  let start = sepIdx;
+  while (start > 0 && isSchemeContinuation(text.charCodeAt(start - 1))) {
+    start -= 1;
+  }
+  if (start === sepIdx || !isAsciiAlpha(text.charCodeAt(start))) {
+    return -1;
+  }
+  return start;
+}
+
 /**
  * Redacts sensitive components from a URL according to spec rules (OBS-11..15).
+ *
+ * Non-`http:`/`https:` schemes (such as `myapp:`, `data:`, `javascript:`, `mailto:`) return ONLY
+ * the lowercased scheme (e.g. `myapp:`, `data:`), because opaque bodies and custom-scheme paths can
+ * carry OAuth codes, credentials, or PII that query redaction alone does not cover (#191).
  *
  * **The result is a re-rendered URL, not the caller's string with holes in it.** Every input goes
  * through WHATWG `URL`, and the output is assembled from its parsed components, so the normalisations
@@ -64,7 +156,7 @@ function hasHashDelimiter(input: URL | string): boolean {
  *
  * @param input - the URL or string to redact.
  * @param queryAllowList - set of allowed query parameter names (default: \{api-version\}).
- * @returns the redacted URL string, or '[malformed url]' if parsing fails.
+ * @returns the redacted URL string, scheme-only for non-http(s) URLs, or '[malformed url]' if parsing fails.
  *
  * @internal
  */
@@ -73,8 +165,10 @@ export function redactUrl(
   queryAllowList: ReadonlySet<string> = DEFAULT_QUERY_ALLOW_LIST,
 ): string {
   try {
-    const rawInput = typeof input === 'string' ? input : input.href;
     const url = typeof input === 'string' ? new URL(input) : input;
+    if (!HTTP_SCHEMES.has(url.protocol)) {
+      return url.protocol;
+    }
     const userinfo =
       url.username !== '' || url.password !== '' ? '***:***@' : '';
     const normalizedAllowList =
@@ -88,24 +182,75 @@ export function redactUrl(
       fragment = '#';
     }
     const separator = query !== '' || hasQueryDelimiter(input) ? '?' : '';
-    const slashes =
-      url.host !== '' || rawInput.startsWith(`${url.protocol}//`) ? '//' : '';
-    return `${url.protocol}${slashes}${userinfo}${url.host}${url.pathname}${separator}${query}${fragment}`;
+    return `${url.protocol}//${userinfo}${url.host}${url.pathname}${separator}${query}${fragment}`;
   } catch {
     return MALFORMED_URL_SENTINEL;
   }
 }
 
-/** Handles header values (like Location or Content-Location) that may be absolute URLs or relative paths. */
-function redactAbsoluteOrRelativeUrl(value: string): string {
+/**
+ * Redacts a URL-shaped string that may be an absolute URL, a relative reference, or malformed
+ * (used for `Location`/`Content-Location` headers, unfollowed redirect targets, and URL
+ * construction errors; OBS-16, #191).
+ *
+ * Parseable URLs go through {@link redactUrl} (so non-`http:`/`https:` schemes reduce to scheme
+ * only). Unparseable or relative values strip everything from the first `?` or `#` onward, return
+ * only the scheme for non-`http:`/`https:` leading schemes, mask everything before the last `@`
+ * (preserving any leading `http://`, `https://`, or `//` prefix), and append `?***` when a query
+ * or fragment was present.
+ *
+ * @internal
+ */
+export function redactUrlValue(value: string): string {
   try {
     return redactUrl(new URL(value));
   } catch {
-    const hasQueryOrFragment = value.includes('?') || value.includes('#');
-    if (!hasQueryOrFragment) return value;
-    const path = value.split(/[?#]/u)[0] ?? value;
-    return `${path}?***`;
+    const cutIdx = firstQueryOrFragmentIndex(value);
+    const hasQueryOrFragment = cutIdx !== -1;
+    const head = hasQueryOrFragment ? value.slice(0, cutIdx) : value;
+    const schemeInfo = extractLeadingScheme(head);
+    if (schemeInfo !== undefined && !HTTP_SCHEMES.has(schemeInfo.scheme)) {
+      return schemeInfo.scheme;
+    }
+    const masked = maskUnparseableUserinfo(head, schemeInfo);
+    return hasQueryOrFragment ? `${masked}?***` : masked;
   }
+}
+
+/**
+ * Redacts any `scheme://...` URL tokens embedded inside a free-form message (such as a runtime
+ * `TypeError` caught during dispatch) so logging a failure cannot leak URL userinfo, query
+ * secrets, or non-HTTP scheme payloads (OBS-11, OBS-12, #191).
+ *
+ * Uses linear index scanning (no backtracking regexes).
+ *
+ * @internal
+ */
+export function redactUrlsInText(text: string): string {
+  let searchFrom = 0;
+  let sepIdx = text.indexOf('://', searchFrom);
+  if (sepIdx === -1) return text;
+
+  let result = '';
+  let cursor = 0;
+  while (sepIdx !== -1) {
+    const start = findSchemeStart(text, sepIdx);
+    if (start === -1 || start < cursor) {
+      searchFrom = sepIdx + 3;
+      sepIdx = text.indexOf('://', searchFrom);
+      continue;
+    }
+    let end = sepIdx + 3;
+    while (end < text.length && !isUrlTokenStop(text.charCodeAt(end))) {
+      end += 1;
+    }
+    result += text.slice(cursor, start);
+    result += redactUrlValue(text.slice(start, end));
+    cursor = end;
+    searchFrom = end;
+    sepIdx = text.indexOf('://', searchFrom);
+  }
+  return cursor === 0 ? text : result + text.slice(cursor);
 }
 
 /**
@@ -143,7 +288,7 @@ export function redactHeaderValue(
 
   const lowerName = name.toLowerCase();
   if (lowerName === 'location' || lowerName === 'content-location') {
-    return redactAbsoluteOrRelativeUrl(value);
+    return redactUrlValue(value);
   }
   if (DEFAULT_HEADER_ALLOW_LIST.has(lowerName)) return value;
   return policy === 'mark' ? REDACTED_MARKER : undefined;
