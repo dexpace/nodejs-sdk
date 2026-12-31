@@ -16,14 +16,16 @@ import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {createServer, type Server} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {Readable} from 'node:stream';
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test';
 import {
   createProxyOptions,
   getGlobalLogger,
   Headers,
+  IoError,
+  isIoError,
   Request,
   RequestOptions,
-  IoError,
   setGlobalLogger,
   TransportFailureError,
   type Body,
@@ -889,5 +891,59 @@ describe('undiciTransport cancellation (TRANSPORT-8)', () => {
       name: 'TransportFailureError',
     });
     await transport.close();
+  });
+});
+
+describe('undiciTransport response-body error mapping (SERDE-12, TRANSPORT-20)', () => {
+  test('maps a native body stream failure to TransportFailureError with its cause intact', async () => {
+    const socketError = Object.assign(new Error('other side closed'), {
+      code: 'UND_ERR_SOCKET',
+    });
+    const body = new Readable({
+      read() {
+        this.push(Buffer.from('partial'));
+        this.destroy(socketError);
+      },
+    });
+    const dispatcher = {
+      request: () =>
+        Promise.resolve({
+          statusCode: 200,
+          headers: {},
+          body,
+        }),
+    } as unknown as Dispatcher;
+    const transport = undiciTransport({dispatcher});
+    const response = await transport.send(
+      Request.newBuilder().url('http://127.0.0.1:1/x').build(),
+    );
+    const error = await rejection(response.text());
+    expect(error).toBeInstanceOf(TransportFailureError);
+    expect(isIoError(error)).toBe(true);
+    expect((error as TransportFailureError).cause).toBe(socketError);
+    await response.close();
+  });
+
+  test('does not double-wrap a DexpaceError already raised by the body stream', async () => {
+    const existing = new TransportFailureError('already typed');
+    const body = new Readable({
+      read() {
+        this.destroy(existing);
+      },
+    });
+    const dispatcher = {
+      request: () =>
+        Promise.resolve({
+          statusCode: 200,
+          headers: {},
+          body,
+        }),
+    } as unknown as Dispatcher;
+    const transport = undiciTransport({dispatcher});
+    const response = await transport.send(
+      Request.newBuilder().url('http://127.0.0.1:1/x').build(),
+    );
+    expect(await rejection(response.text())).toBe(existing);
+    await response.close();
   });
 });

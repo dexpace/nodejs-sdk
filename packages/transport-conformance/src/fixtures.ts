@@ -88,12 +88,48 @@ function routeBodyless(pathname: string, res: ServerResponse): boolean {
   }
 }
 
+/**
+ * Fixtures that deliver 200 headers plus a partial body and then destroy the TCP socket mid-body
+ * (SERDE-12, TRANSPORT-20, #125). Extracted alongside `routeBodyless` to keep `route()` compact.
+ */
+function routeDroppedBody(pathname: string, res: ServerResponse): boolean {
+  switch (pathname) {
+    case '/drop-body-content-length':
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-length': '1000',
+      });
+      res.write('{"partial":');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 20);
+      return true;
+    case '/drop-body-chunked':
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.write('{"partial":');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 20);
+      return true;
+    case '/drop-body-sse':
+      res.writeHead(200, {'content-type': 'text/event-stream'});
+      res.write('data: first\n\n');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 20);
+      return true;
+    default:
+      return false;
+  }
+}
+
 function route(
   pathname: string,
   req: IncomingMessage,
   res: ServerResponse,
 ): void {
   if (routeBodyless(pathname, res)) return;
+  if (routeDroppedBody(pathname, res)) return;
   switch (pathname) {
     case '/echo-headers':
       res.writeHead(200, {'content-type': 'application/json'});

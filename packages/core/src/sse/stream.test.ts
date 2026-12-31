@@ -6,8 +6,12 @@
 // SSE-30 (auto-terminal release failure swallowed vs explicit close propagating), SSE-31 (close during a
 // pending read surfaces as a read failure), SSE-32 (bodyless response), SSE-39 (no read-ahead).
 import {expect, test} from 'bun:test';
+import {Protocol} from '../http/protocol.js';
+import {Request} from '../http/request.js';
+import {Response} from '../http/response.js';
+import {Status} from '../http/status.js';
 import {BufferedSource} from '../io/buffered-source.js';
-import {IoError} from '../io/errors.js';
+import {IoError, TransportFailureError} from '../io/errors.js';
 import {suppress, type SuppressedErrorLike} from '../suppress.js';
 import {SseStreamError} from './errors.js';
 import type {SseEvent} from './event.js';
@@ -587,4 +591,76 @@ test('bindAbort routes release failure to onReleaseFailure', async () => {
   await new Promise(r => setTimeout(r, 10));
 
   expect(releaseFailure).toBe(closeError);
+});
+
+test('a mid-stream failure whose release rejects with the same instance is not wrapped in SuppressedError (SSE-29)', async () => {
+  const readFailure = new TransportFailureError('socket reset');
+  const web = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: a\n\n'));
+      controller.error(readFailure);
+    },
+  });
+  let closeCount = 0;
+  const stream = new SseStream(new SseParser(BufferedSource.overStream(web)), {
+    close(): Promise<void> {
+      closeCount += 1;
+      return Promise.reject(readFailure);
+    },
+  });
+
+  let caught: unknown;
+  try {
+    for await (const _event of stream) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBe(readFailure);
+  expect(closeCount).toBe(1);
+  // A subsequent idempotent close() in a finally block must not re-throw the already-surfaced error.
+  await stream.close();
+});
+
+test('sseStreamFrom over a real Response whose body errors propagates the error directly without SuppressedError (SSE-29)', async () => {
+  const readFailure = new TransportFailureError('other side closed');
+  let pulls = 0;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(new TextEncoder().encode('data: first\n\n'));
+          return;
+        }
+        controller.error(readFailure);
+      },
+    },
+    {highWaterMark: 0},
+  );
+  const response = Response.newBuilder()
+    .request(Request.newBuilder().url('https://example.com/events').build())
+    .protocol(Protocol.HTTP_1_1)
+    .status(Status.of(200))
+    .body(body)
+    .build();
+
+  const stream = sseStreamFrom(response);
+  const seen: string[] = [];
+  let caught: unknown;
+  try {
+    for await (const event of stream) {
+      seen.push(event.data.join('\n'));
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(seen).toEqual(['first']);
+  expect(caught).toBe(readFailure);
+  expect(body.locked).toBe(false);
+  await stream.close();
+  await response.close();
 });

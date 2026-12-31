@@ -277,6 +277,7 @@ async function closeThenRethrow(
   try {
     await response.close();
   } catch (closeError: unknown) {
+    if (closeError === primary) throw primary;
     throw suppress(
       primary,
       closeError,

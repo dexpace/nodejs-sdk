@@ -3,6 +3,7 @@
 // The single TRANSPORT-N conformance suite, run once per transport package so the two adapters cannot
 // drift. Exercises: TRANSPORT-1..9, TRANSPORT-11..17, TRANSPORT-20..21, TRANSPORT-23..29, BODY-13,
 // RETRY-2 (a permanent misconfiguration is outside the retryable IoError tree),
+// SERDE-12/SSE-29 (mid-body connection drops map to TransportFailureError across every read path),
 // HTTP-35 (a transport-wide default timeout outside AbortSignal.timeout()'s range is refused at the
 // factory),
 // SEAM-12, SEAM-16, SEAM-30, NFR-15, and AUTH-12/AUTH-25 to the extent a transport is
@@ -27,6 +28,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test';
 import {
+  decodeResponse,
+  DeserializationError,
   getBuildInfo,
   getGlobalLogger,
   Headers,
@@ -34,7 +37,11 @@ import {
   Request,
   RequestOptions,
   setGlobalLogger,
+  sseStreamFrom,
+  TransportFailureError,
   type Body,
+  type DecodeTarget,
+  type Deserializer,
   type Logger,
   type Transport,
 } from '@dexpace/core';
@@ -1095,6 +1102,97 @@ function registerScopedRows(ctx: SuiteContext): void {
   }
 }
 
+/** Minimal conforming JSON deserializer for the SERDE-12 body-drop row (no `@dexpace/codec-json` dep). */
+const conformanceDeserializer: Deserializer = {
+  deserialize<T>(data: Uint8Array, target: DecodeTarget<T>): T {
+    return target.schema.parse(
+      JSON.parse(new TextDecoder().decode(data)) as unknown,
+    );
+  },
+  async deserializeFrom<T>(
+    source: ReadableStream<Uint8Array>,
+    target: DecodeTarget<T>,
+  ): Promise<T> {
+    const reader = source.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let text = '';
+    try {
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, {stream: true});
+      }
+      text += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+    return target.schema.parse(JSON.parse(text) as unknown);
+  },
+};
+
+function registerBodyDropRows(ctx: SuiteContext): void {
+  describe('SERDE-12, TRANSPORT-20, SSE-29: a connection lost mid-body surfaces as TransportFailureError', () => {
+    for (const path of ['/drop-body-content-length', '/drop-body-chunked']) {
+      test(`response.text() maps a dropped socket (${path}) to TransportFailureError`, async () => {
+        await withTransport(ctx.makeTransport, async transport => {
+          const response = await transport.send(
+            Request.newBuilder().url(ctx.url(path)).build(),
+          );
+          expect(response.status.code).toBe(200);
+          const error = await rejection(response.text());
+          expect(error).toBeInstanceOf(TransportFailureError);
+          expect(isIoError(error)).toBe(true);
+          expect((error as Error).cause).toBeDefined();
+          await response.close();
+        });
+      });
+
+      test(`decodeResponse() maps a dropped socket (${path}) to TransportFailureError, not DeserializationError or SuppressedError`, async () => {
+        await withTransport(ctx.makeTransport, async transport => {
+          const response = await transport.send(
+            Request.newBuilder().url(ctx.url(path)).build(),
+          );
+          expect(response.status.code).toBe(200);
+          const error = await rejection(
+            decodeResponse(response, conformanceDeserializer, {
+              schema: {parse: (input: unknown) => input},
+              typeName: 'Payload',
+            }),
+          );
+          expect(error).toBeInstanceOf(TransportFailureError);
+          expect(error).not.toBeInstanceOf(DeserializationError);
+          expect(isIoError(error)).toBe(true);
+          await response.close();
+        });
+      });
+    }
+
+    test('sseStreamFrom() maps a dropped socket mid-stream to TransportFailureError without SuppressedError', async () => {
+      await withTransport(ctx.makeTransport, async transport => {
+        const response = await transport.send(
+          Request.newBuilder().url(ctx.url('/drop-body-sse')).build(),
+        );
+        expect(response.status.code).toBe(200);
+        const stream = sseStreamFrom(response);
+        const seen: string[] = [];
+        let caught: unknown;
+        try {
+          for await (const event of stream) {
+            seen.push(event.data.join('\n'));
+          }
+        } catch (error: unknown) {
+          caught = error;
+        }
+        expect(seen).toEqual(['first']);
+        expect(caught).toBeInstanceOf(TransportFailureError);
+        expect(isIoError(caught)).toBe(true);
+        await stream.close();
+        await response.close();
+      });
+    });
+  });
+}
+
 /**
  * Registers the whole `TRANSPORT-N` conformance suite against one transport factory.
  *
@@ -1142,5 +1240,6 @@ export function runTransportConformanceSuite(
     registerProxyRefusalRows(ctx);
     registerDefaultTimeoutRows(ctx);
     registerScopedRows(ctx);
+    registerBodyDropRows(ctx);
   });
 }

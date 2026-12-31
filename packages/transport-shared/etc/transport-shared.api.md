@@ -105,10 +105,20 @@ export function pumpBody(body: Body_2): BodyPump;
 // @internal
 export function requireValidDefaultTimeoutMs(value: number | undefined): void;
 
+// Warning: (ae-internal-missing-underscore) The name "toBodyReadFailure" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function toBodyReadFailure(error: unknown, fallbackMessage?: string): DexpaceError;
+
 // Warning: (ae-internal-missing-underscore) The name "toDispatchFailure" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
 export function toDispatchFailure(error: unknown, fallbackMessage: string): Error;
+
+// Warning: (ae-internal-missing-underscore) The name "wrapResponseBodyStream" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function wrapResponseBodyStream(source: ReadableStream<Uint8Array>, fallbackMessage?: string): ReadableStream<Uint8Array>;
 
 // (No @packageDocumentation comment for this package)
 

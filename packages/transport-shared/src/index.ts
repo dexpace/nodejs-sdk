@@ -20,4 +20,8 @@ export {
   mapOutboundHeaders,
   type MapOutboundHeadersOptions,
 } from './header-mapping.js';
+export {
+  toBodyReadFailure,
+  wrapResponseBodyStream,
+} from './response-body-stream.js';
 export {forkSignal, type ForkedSignal} from './signal-fork.js';

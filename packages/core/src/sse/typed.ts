@@ -124,6 +124,7 @@ async function runMapper<T>(
     try {
       await stream.close();
     } catch (closeError: unknown) {
+      if (closeError === mapperError) throw mapperError;
       throw suppress(
         mapperError,
         closeError,

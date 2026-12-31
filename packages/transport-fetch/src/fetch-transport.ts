@@ -24,6 +24,7 @@ import {
   pumpBody,
   requireValidDefaultTimeoutMs,
   toDispatchFailure,
+  wrapResponseBodyStream,
   type ForkedSignal,
   type HeaderDropLogging,
 } from '@dexpace/transport-shared';
@@ -207,10 +208,18 @@ function adaptResponse(
       // three (measured 2026-09-05) -- so forwarding `fetchResponse.body` made the SHAPE of a
       // body-less response a property of the runtime rather than of this SDK. `#exchange` releases
       // whatever handle this declines (audit #67 / #82).
+      //
+      // When a body IS present, wrap it so mid-body connection drops map to `TransportFailureError`
+      // instead of surfacing runtime-specific `TypeError: terminated` (Node) or `ECONNRESET` (Bun)
+      // (SERDE-12, TRANSPORT-20).
       .body(
-        hasNoResponseBody(request.method, fetchResponse.status)
+        hasNoResponseBody(request.method, fetchResponse.status) ||
+          fetchResponse.body === null
           ? null
-          : fetchResponse.body,
+          : wrapResponseBodyStream(
+              fetchResponse.body,
+              'fetch response body could not be read',
+            ),
       )
       .build()
   );

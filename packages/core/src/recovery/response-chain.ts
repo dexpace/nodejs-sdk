@@ -136,6 +136,7 @@ async function toFailureClosingSuccess(
       await current.value.close();
     }
   } catch (closeError) {
+    if (closeError === thrownError) return failure(thrownError);
     return failure(
       suppress(
         thrownError,

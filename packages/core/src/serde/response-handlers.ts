@@ -69,25 +69,26 @@ async function closingAfter<T>(
  * public surface, so the structural check is the supported test rather than an `instanceof`.
  *
  * **The limit of that discriminator, stated plainly.** Every error already in the SDK's own typed
- * tree passes through untouched, so a stream failure raised by this SDK's I/O layer is always
- * recognizable. A **foreign** stream error is not: core hands the live stream to the codec and
- * never reads it, so at the point of the catch a transport's raw error is indistinguishable from a
+ * tree passes through untouched, so a stream failure raised by this SDK's I/O layer or by either
+ * shipped transport (`@dexpace/transport-fetch` and `@dexpace/transport-undici`, both of which map
+ * mid-body read failures into `TransportFailureError`) is always recognizable. A **foreign**
+ * transport's unmapped stream error is not: core hands the live stream to the codec and never reads
+ * it, so at the point of the catch an untyped stream error is indistinguishable from a
  * non-conforming codec leaking one. Since SERDE-27 requires a codec/parse failure be surfaced as a
- * serde exception, the untyped case is wrapped — and a foreign transport's stream error is
- * therefore reported as a {@link DeserializationError}. Affected in practice: any transport whose
- * response body is not built by this SDK — a `fetch`/undici body (`TypeError('terminated')`), a
- * hand-built `ReadableStream` errored with a bare `Error`, or an aborted body
- * (`DOMException` named `'AbortError'`). Distinguishing them needs the transport to tag its stream
- * errors; until it does, treat `isSerdeError(e) === true` as "payload **or** foreign stream", not
- * as proof of a payload failure.
+ * serde exception, the untyped case is wrapped — and a foreign transport's raw stream error is
+ * therefore reported as a {@link DeserializationError}. Affected in practice: custom or third-party
+ * transports whose response body surfaces raw platform errors without mapping them into
+ * `DexpaceError` (such as a hand-built `ReadableStream` errored with a bare `Error`). Distinguishing
+ * them needs that transport to map its stream errors into the SDK's error tree, as the shipped
+ * transports do.
  *
  * @param response - the response to decode and close.
  * @param deserializer - the decode half of a `Serde`; explicit because core owns no codec (SEAM-1).
  * @param target - the runtime witness plus its optional diagnostic label.
  * @returns a promise of the decoded value.
  * @throws DeserializationError when the response carried no body, when the payload is malformed or
- * does not match the schema, or — see the limit above — when a foreign stream error could not be
- * told apart from a codec failure.
+ * does not match the schema, or — see the limit above — when a foreign transport's unmapped stream
+ * error could not be told apart from a codec failure.
  * @throws TypeError when the response body is already locked by another consumer. A programmer
  * error (two consumers racing one response), reported as the same plain `TypeError`
  * `Response.bytes()` raises for it rather than being demoted to a payload failure.

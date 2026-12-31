@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/http/response.ts
+import {suppress} from '../suppress.js';
 import type {Builder} from './builder.js';
 import {requireField} from './builder.js';
 import {decodeBodyText, resolveCharset} from './charset.js';
@@ -7,6 +8,41 @@ import {Headers} from './headers.js';
 import type {Protocol} from './protocol.js';
 import type {Request} from './request.js';
 import type {Status} from './status.js';
+
+/**
+ * Whether `error` is the stored error of an already-errored `ReadableStream` rather than a failure
+ * raised by cancelling a live stream.
+ *
+ * Per WHATWG Streams (`ReadableStreamCancel` step 3), cancelling an already-errored stream rejects
+ * with its `[[storedError]]` without invoking the underlying source's `cancel()` callback. Calling
+ * `getReader()` on an errored stream yields a `reader.closed` promise already rejected with that
+ * exact `[[storedError]]`, whereas on a stream closed by a failing `cancel()` `reader.closed` is
+ * fulfilled (and on a still-open stream `releaseLock()` rejects it with a fresh `TypeError`).
+ */
+async function isStoredStreamError(
+  stream: ReadableStream<Uint8Array>,
+  error: unknown,
+): Promise<boolean> {
+  if (stream.locked || typeof stream.getReader !== 'function') return false;
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = stream.getReader();
+  } catch {
+    return false;
+  }
+  const closed = reader.closed;
+  try {
+    reader.releaseLock();
+  } catch {
+    // Bun 1.3.14 can throw from releaseLock() on an already-terminated native fetch stream.
+  }
+  try {
+    await closed;
+    return false;
+  } catch (stored: unknown) {
+    return stored === error;
+  }
+}
 
 // eslint-disable-next-line max-params -- private, builder-internal plumbing; field count fixed by HTTP-6
 let createResponse: (
@@ -146,6 +182,7 @@ export class Response {
     // it above the try meant the one failure BODY-16's guarantee most needs to cover was the one that
     // skipped the close entirely, leaving the connection held.
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let readFailure: {readonly error: unknown} | undefined;
     try {
       reader = this.#body.getReader();
       for (;;) {
@@ -155,13 +192,19 @@ export class Response {
         chunks.push(value);
         total += value.length;
       }
+    } catch (error: unknown) {
+      readFailure = {error};
     } finally {
       // MUST precede close(): ReadableStream.cancel() rejects with TypeError on a locked stream, and
       // reading to done does NOT release the lock. Without this the finally replaces the read value
       // with a TypeError and bytes()/text() never succeed.
       reader?.releaseLock();
-      await this.close();
     }
+    if (readFailure !== undefined) {
+      await this.#closeAfterReadFailure(readFailure.error);
+      throw readFailure.error;
+    }
+    await this.close();
     const result = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {
@@ -195,7 +238,7 @@ export class Response {
    * Idempotent, and safe to call while an external consumer still holds the body's reader lock.
    *
    * @throws Whatever cancelling the body stream raises, other than the `TypeError` a locked stream
-   * reports — that one is expected here and swallowed.
+   * reports or the stored error of a stream that had already errored — neither is a release failure.
    */
   async close(): Promise<void> {
     // Memoized rather than flag-guarded, the same shape BufferedSink.close settled on for IO-5/IO-41:
@@ -206,13 +249,32 @@ export class Response {
     return this.#closing;
   }
 
+  async #closeAfterReadFailure(readError: unknown): Promise<void> {
+    try {
+      await this.close();
+    } catch (closeError: unknown) {
+      if (closeError !== readError) {
+        throw suppress(
+          readError,
+          closeError,
+          'reading the response body failed and closing the response also failed',
+        );
+      }
+    }
+  }
+
   async #release(): Promise<void> {
     if (this.#body === null) return;
+    const body = this.#body;
     // BODY-15 forbids assuming the body was read, so an external consumer may still hold the reader
-    // lock -- cancel() rejects with TypeError in that case. Swallow only that: the caller asked to
-    // release the connection, and the lock holder's own close will finish the job.
-    await this.#body.cancel().catch((error: unknown) => {
-      if (!(error instanceof TypeError)) throw error;
+    // lock -- cancel() rejects with TypeError in that case. Swallow that, and also swallow the
+    // stored error that cancelling an already-errored stream echoes back (WHATWG Streams
+    // `ReadableStreamCancel` step 3): the stream already failed and its underlying cancel() hook
+    // does not run, so repeating that error here is not a second release failure.
+    await body.cancel().catch(async (error: unknown) => {
+      if (error instanceof TypeError) return;
+      if (await isStoredStreamError(body, error)) return;
+      throw error;
     });
   }
 }
