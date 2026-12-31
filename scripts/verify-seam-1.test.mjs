@@ -102,7 +102,7 @@ const CLEAN_CORE = {name: '@dexpace/core', dependencies: {}};
 const CLEAN_ADAPTER = {
   name: '@dexpace/codec-fake',
   dependencies: {},
-  peerDependencies: {'@dexpace/core': 'workspace:*'},
+  peerDependencies: {'@dexpace/core': 'workspace:^'},
   peerDependenciesMeta: {'@dexpace/core': {optional: false}},
 };
 
@@ -144,7 +144,7 @@ test('verify-seam-1.mjs allows only the dependencies NFR-2 grants a package by n
   const granted = {
     ...CLEAN_ADAPTER,
     name: '@dexpace/transport-undici',
-    dependencies: {'@dexpace/transport-shared': 'workspace:*', undici: '^6'},
+    dependencies: {'@dexpace/transport-shared': 'workspace:^', undici: '^6'},
   };
   assert.match(
     runAgainstFixture({core: CLEAN_CORE, 'transport-undici': granted}),
@@ -161,6 +161,21 @@ test('verify-seam-1.mjs allows only the dependencies NFR-2 grants a package by n
       }),
     /NFR-2 violation: @dexpace\/transport-undici declared unexpected runtime dependencies: lodash/,
     'a dependency outside the grant did not fail the gate',
+  );
+  assert.throws(
+    () =>
+      runAgainstFixture({
+        core: CLEAN_CORE,
+        'transport-undici': {
+          ...granted,
+          dependencies: {
+            '@dexpace/transport-shared': 'workspace:*',
+            undici: '^6',
+          },
+        },
+      }),
+    /packaging violation: @dexpace\/transport-undici must declare internal dependency @dexpace\/transport-shared as "workspace:\^"/,
+    'a workspace:* internal runtime dependency did not fail the gate',
   );
 });
 
@@ -181,6 +196,20 @@ test('verify-seam-1.mjs fails when an adapter declares no @dexpace/core peerDepe
   assert.throws(
     () => runAgainstFixture({core: CLEAN_CORE, 'codec-fake': noPeer}),
     /dual-package hazard: @dexpace\/codec-fake must declare @dexpace\/core as a peerDependency/,
+  );
+});
+
+test('verify-seam-1.mjs fails when an adapter pins @dexpace/core with workspace:* instead of workspace:^', () => {
+  assert.throws(
+    () =>
+      runAgainstFixture({
+        core: CLEAN_CORE,
+        'codec-fake': {
+          ...CLEAN_ADAPTER,
+          peerDependencies: {'@dexpace/core': 'workspace:*'},
+        },
+      }),
+    /packaging violation: @dexpace\/codec-fake must declare @dexpace\/core peerDependency as "workspace:\^"/,
   );
 });
 

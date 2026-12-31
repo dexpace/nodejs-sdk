@@ -42,7 +42,7 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
       },
     },
     "packages/codec-json": {
@@ -56,7 +56,7 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
       },
     },
     "packages/core": {
@@ -77,7 +77,7 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
         "debug": ">=4.0.0",
       },
       "optionalPeers": [
@@ -95,7 +95,7 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
         "pino": ">=8.0.0",
       },
       "optionalPeers": [
@@ -114,7 +114,7 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
         "rxjs": "^7.8.0",
       },
     },
@@ -142,7 +142,7 @@
       "name": "@dexpace/transport-fetch",
       "version": "0.0.0",
       "dependencies": {
-        "@dexpace/transport-shared": "workspace:*",
+        "@dexpace/transport-shared": "workspace:^",
       },
       "devDependencies": {
         "@dexpace/core": "workspace:*",
@@ -153,7 +153,7 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
       },
     },
     "packages/transport-shared": {
@@ -167,14 +167,14 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
       },
     },
     "packages/transport-undici": {
       "name": "@dexpace/transport-undici",
       "version": "0.0.0",
       "dependencies": {
-        "@dexpace/transport-shared": "workspace:*",
+        "@dexpace/transport-shared": "workspace:^",
         "undici": "^6.29.2",
       },
       "devDependencies": {
@@ -186,7 +186,7 @@
         "typescript": "catalog:",
       },
       "peerDependencies": {
-        "@dexpace/core": "workspace:*",
+        "@dexpace/core": "workspace:^",
       },
     },
   },

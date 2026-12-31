@@ -26,7 +26,7 @@
   "sideEffects": false,
   "dependencies": {},
   "peerDependencies": {
-    "@dexpace/core": "workspace:*",
+    "@dexpace/core": "workspace:^",
     "rxjs": "^7.8.0"
   },
   "peerDependenciesMeta": {

@@ -50,6 +50,7 @@ import {
 import {tmpdir} from 'node:os';
 import {join, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {collectWorkspaceInfo, packWorkspacePackage} from './pack-workspace.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const packagesDir = join(repoRoot, 'packages');
@@ -111,27 +112,8 @@ function digestArtifacts() {
 }
 
 /**
- * Every package `npm pack` produces a publishable tarball for. `private: true` packages
- * (`shrink-test`, `transport-conformance`) never ship, so their bytes are not an artifact.
- */
-function publishablePackages() {
-  const names = [];
-  for (const pkg of readdirSync(packagesDir, {withFileTypes: true})) {
-    if (!pkg.isDirectory()) continue;
-    const manifest = join(packagesDir, pkg.name, 'package.json');
-    try {
-      if (JSON.parse(readFileSync(manifest, 'utf8')).private !== true) {
-        names.push(pkg.name);
-      }
-    } catch {
-      // No manifest — not a package, so nothing to pack.
-    }
-  }
-  return names.sort();
-}
-
-/**
- * Map of `npm-pack:<tarball>` → SHA-256 of the tarball, packed into a temp dir this owns.
+ * Map of `npm-pack:<tarball>` → SHA-256 of the publishable tarball (with `workspace:` and
+ * `catalog:` ranges rewritten through `pack-workspace.mjs`), packed into a temp dir this owns.
  *
  * Packing outside the repo keeps the tarballs out of `collectArtifacts()`'s walk and out of
  * `git status`; the dir is removed even when a pack throws.
@@ -140,12 +122,9 @@ function digestTarballs(label) {
   process.stdout.write(`verify-reproducible-build: ${label} pack…\n`);
   const dest = mkdtempSync(join(tmpdir(), `dexpace-repro-${label}-`));
   try {
-    for (const name of publishablePackages()) {
-      execFileSync('npm', ['pack', '--pack-destination', dest], {
-        cwd: join(packagesDir, name),
-        // `npm pack` narrates the whole tarball manifest on stderr; the digests are the signal.
-        stdio: ['ignore', 'ignore', 'ignore'],
-      });
+    const workspaceInfo = collectWorkspaceInfo(repoRoot);
+    for (const pkg of workspaceInfo.publishable) {
+      packWorkspacePackage(repoRoot, pkg.dir, dest, workspaceInfo);
     }
     const digests = new Map();
     for (const file of readdirSync(dest).sort()) {

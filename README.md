@@ -238,7 +238,7 @@ bun run test:node      # the built artifact under node --test
 bun run api            # every committed etc/*.api.md matches
 ```
 
-Twenty-two named CI steps across two jobs, every one blocking
+Twenty-three named CI steps across two jobs, every one blocking
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Run all of them locally before claiming
 work is done:
 
