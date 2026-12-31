@@ -66,12 +66,15 @@ jobs:
         run: bun run api
 
       # `lint:publish` ignores attw's `cjs-resolves-to-esm` rule. That is not a
-      # workaround for a fixable defect: @dexpace/core is ESM-only by design (no
-      # `require` condition in its exports map), so a CJS `require()` of it
-      # necessarily resolves to ESM and attw always flags it. Every other attw
-      # rule stays blocking. The `main`/`types` fields on the package exist so
-      # legacy `node10` resolution still finds the entry point — without them
-      # attw reports a hard resolution failure.
+      # workaround for a fixable defect: every publishable package is ESM-only
+      # by design (exporting its ESM entry under the `default` condition, with
+      # no CommonJS build or `require` condition), so CJS `require()` resolves
+      # to the single ESM module — which Node >= 20.19 / >= 22.12 loads
+      # synchronously via `require(esm)` without duplicating the module graph,
+      # while attw's `node16 (from CJS)` check still flags `cjs-resolves-to-esm`.
+      # Every other attw rule stays blocking. The `main`/`types` fields on each
+      # package exist so legacy `node10` resolution still finds the entry point —
+      # without them attw reports a hard resolution failure.
       - name: Package health (publint + attw)
         run: bun run lint:publish
 
