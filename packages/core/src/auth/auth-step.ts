@@ -142,7 +142,7 @@ function buildHandlers(
 }
 
 /**
- * AUTH-30's pluggable 401/407 reaction.
+ * AUTH-30's pluggable 401 reaction.
  *
  * Returning `undefined` means "no replacement" — the challenge response is surfaced unchanged. A
  * returned request is driven exactly once through a fresh copy of the downstream chain, with no
@@ -182,7 +182,7 @@ export interface AuthStepSettings {
    */
   readonly tiers: AuthTiers;
   /**
-   * Replaces the scheme-dependent default 401/407 reaction entirely — e.g. a custom OAuth2
+   * Replaces the scheme-dependent default 401 reaction entirely — e.g. a custom OAuth2
    * refresh-token grant (AUTH-30).
    */
   readonly challengeHook?: ChallengeHook | undefined;
@@ -289,11 +289,6 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
-/** AUTH-25: which challenge header carried the offer decides which header the answer goes into. */
-function answerHeaderName(isProxy: boolean): string {
-  return isProxy ? 'Proxy-Authorization' : 'Authorization';
-}
-
 /**
  * `OAUTH2` and `API_KEY` stamp preemptively — no server round-trip is needed to know what to send.
  * `BASIC`, `DIGEST`, and `NO_AUTH` never do: Digest structurally cannot stamp before seeing the
@@ -395,16 +390,12 @@ async function planOutbound(
   };
 }
 
-interface ChallengeSelection {
-  /** Every value the matching challenge header carried, in wire order. */
-  readonly values: readonly string[];
-  readonly isProxy: boolean;
-}
-
 /**
- * AUTH-25: a 401 is answered from `WWW-Authenticate`, a 407 from `Proxy-Authenticate`. Reading only
- * the header that matches the status keeps the pairing honest — a 401 carrying a stray
- * `Proxy-Authenticate` must not produce a `Proxy-Authorization`, and vice versa.
+ * Reads every `WWW-Authenticate` value carried on a 401 challenge, in wire order.
+ *
+ * Origin-only (issue #193, AUTH-25 deviation in `docs/deviations.md`): `authStep` reacts to `401`
+ * only and never answers a `407` with API credentials in `Proxy-Authorization`. Reading only
+ * `WWW-Authenticate` also ensures a `401` carrying a stray `Proxy-Authenticate` is not answered.
  *
  * `getAll`, not `get`. RFC 9110 §5.3 lets a server send a list-valued field either comma-joined into
  * one line or repeated across several, and RFC 7616 §3.3 recommends the repeated form for Digest
@@ -417,16 +408,13 @@ interface ChallengeSelection {
  */
 function pickChallengeHeader(
   response: Response,
-): ChallengeSelection | undefined {
-  const isProxy = response.status.code !== 401;
-  const values = response.headers.getAll(
-    isProxy ? 'Proxy-Authenticate' : 'WWW-Authenticate',
-  );
-  return values.length === 0 ? undefined : {values, isProxy};
+): readonly string[] | undefined {
+  const values = response.headers.getAll('WWW-Authenticate');
+  return values.length === 0 ? undefined : values;
 }
 
 /**
- * Every challenge the selected header offered, in wire order (AUTH-12).
+ * Every challenge `WWW-Authenticate` offered, in wire order (AUTH-12).
  *
  * Each value is parsed on its OWN, and the lists are concatenated — never joined into one string
  * first. `parseChallenges` is total (AUTH-13), but its recovery is bounded by the string it is handed:
@@ -434,8 +422,8 @@ function pickChallengeHeader(
  * swallow a satisfiable later one whole. Parsing per value keeps the blast radius of a broken header
  * line inside that line.
  */
-function challengesOf(selection: ChallengeSelection): readonly Challenge[] {
-  return selection.values.flatMap(value => parseChallenges(value));
+function challengesOf(values: readonly string[]): readonly Challenge[] {
+  return values.flatMap(value => parseChallenges(value));
 }
 
 interface DefaultHookContext {
@@ -451,7 +439,7 @@ interface DefaultHookContext {
 /** AUTH-36: evict the exact rejected token, fetch a genuinely fresh one, re-stamp once. */
 async function oauth2ChallengeHook(
   request: Request,
-  selection: ChallengeSelection,
+  values: readonly string[],
   context: DefaultHookContext,
 ): Promise<Request | undefined> {
   const bearer = context.credentials.bearer;
@@ -459,11 +447,10 @@ async function oauth2ChallengeHook(
     bearer !== undefined,
     'resolved OAUTH2 but no bearer credential configured',
   );
-  const headerName = answerHeaderName(selection.isProxy);
-  const rejected = request.headers.get(headerName);
+  const rejected = request.headers.get('Authorization');
   // AUTH-36: no Authorization on the rejected request -> surface the challenge unchanged.
   if (rejected === undefined) return undefined;
-  const challenges: readonly Challenge[] = challengesOf(selection);
+  const challenges: readonly Challenge[] = challengesOf(values);
   if (!challenges.some(challenge => challenge.scheme === 'bearer')) {
     return undefined; // AUTH-36: the response advertises no Bearer challenge
   }
@@ -474,7 +461,7 @@ async function oauth2ChallengeHook(
   // provider fetch to arrive at the same place.
   const preserved = context.bearerCache.evict(rejected);
   if (preserved !== undefined) {
-    return withHeader(request, headerName, `Bearer ${preserved.token}`);
+    return withHeader(request, 'Authorization', `Bearer ${preserved.token}`);
   }
 
   // AUTH-37's post-eviction clause: a fetch that STARTED after this 401, so the retry cannot re-send
@@ -494,22 +481,21 @@ async function oauth2ChallengeHook(
     nowMs: context.nowMs,
     signal: context.signal,
   });
-  return withHeader(request, headerName, `Bearer ${token.token}`);
+  return withHeader(request, 'Authorization', `Bearer ${token.token}`);
 }
 
 /**
  * AUTH-23–AUTH-25: delegate to the composing handler; no replacement when nothing is satisfiable.
  *
- * `selection.isProxy` reaches {@link answerHeaderName} and nothing else. The handlers produce the
- * header VALUE only, and neither of them varies it by proxy-ness, so the flag stops here rather than
- * being threaded into a contract that cannot use it.
+ * The handlers produce the header VALUE only; `authStep` answers origin 401 challenges into
+ * `Authorization` only (deviation from AUTH-25 recorded in `docs/deviations.md`).
  */
 async function basicDigestChallengeHook(
   request: Request,
-  selection: ChallengeSelection,
+  values: readonly string[],
   context: DefaultHookContext,
 ): Promise<Request | undefined> {
-  const challenges = challengesOf(selection);
+  const challenges = challengesOf(values);
   const url = request.url; // HTTP-5: a fresh URL per access, so read it once.
   const requestTarget = `${url.pathname}${url.search}`;
   const value = await context.composing.stamp(challenges, {
@@ -517,7 +503,7 @@ async function basicDigestChallengeHook(
     requestTarget,
   });
   if (value === undefined) return undefined;
-  return withHeader(request, answerHeaderName(selection.isProxy), value);
+  return withHeader(request, 'Authorization', value);
 }
 
 /**
@@ -530,19 +516,16 @@ async function basicDigestChallengeHook(
  * sixth `AuthScheme` added later must not silently inherit the BASIC/DIGEST branch's stamping.
  */
 async function defaultChallengeHook(
-  response: Response,
+  values: readonly string[],
   request: Request,
   context: DefaultHookContext,
 ): Promise<Request | undefined> {
-  const selection = pickChallengeHeader(response);
-  if (selection === undefined) return undefined;
-
   switch (context.scheme) {
     case 'OAUTH2':
-      return oauth2ChallengeHook(request, selection, context);
+      return oauth2ChallengeHook(request, values, context);
     case 'BASIC':
     case 'DIGEST':
-      return basicDigestChallengeHook(request, selection, context);
+      return basicDigestChallengeHook(request, values, context);
     case 'API_KEY':
     case 'NO_AUTH':
       return undefined;
@@ -641,11 +624,11 @@ interface ChallengeDrive {
 }
 
 /**
- * AUTH-30–AUTH-33: the 401/407 reaction, split out of the pillar closure to keep both under the
+ * AUTH-30–AUTH-33: the 401 reaction, split out of the pillar closure to keep both under the
  * 70-line cap and to give the response-lifecycle rules one place to live.
  *
  * The challenge response is returned OPEN — the caller's to close — on every no-replay outcome (no
- * matching challenge header, a one-shot body, a hook yielding nothing, a non-replayable replacement).
+ * `WWW-Authenticate` header, a one-shot body, a hook yielding nothing, a non-replayable replacement).
  * It is CLOSED before the replay dispatch, and before propagating a hook throw or a replay-path guard
  * failure.
  */
@@ -653,9 +636,9 @@ async function handleChallenge(drive: ChallengeDrive): Promise<Response> {
   const {response, outbound, outboundGuarded, fork, settings, hookContext} =
     drive;
 
-  const selection = pickChallengeHeader(response);
-  // AUTH-33: no matching challenge header -> unchanged, and the hook is never consulted.
-  if (selection === undefined) return response;
+  const values = pickChallengeHeader(response);
+  // AUTH-33: no `WWW-Authenticate` header -> unchanged, and the hook is never consulted.
+  if (values === undefined) return response;
 
   // There is deliberately NO "skip the hook when the body is one-shot" fast path here. An earlier
   // shape had one, on the reasoning that the default hook would only fetch a replacement that is
@@ -675,7 +658,7 @@ async function handleChallenge(drive: ChallengeDrive): Promise<Response> {
 
   const hook: ChallengeHook =
     settings.challengeHook ??
-    ((res, req) => defaultChallengeHook(res, req, hookContext));
+    ((_res, req) => defaultChallengeHook(values, req, hookContext));
 
   const replacement = await runHook(hook, {
     response,
@@ -730,9 +713,10 @@ async function handleChallenge(drive: ChallengeDrive): Promise<Response> {
  * Nested inside both redirect (5b) and retry (5a) per AUTH-27's "redirect wraps retry wraps auth", so
  * it re-resolves and re-stamps per redirect hop and per retry attempt (PIPE-2).
  *
- * Both challenge statuses are handled: a 401 is answered from `WWW-Authenticate` into `Authorization`,
- * a 407 from `Proxy-Authenticate` into `Proxy-Authorization` (AUTH-25). A cross-origin-marked hop
- * answers neither (AUTH-29).
+ * Only origin `401` challenges are handled — answered from `WWW-Authenticate` into `Authorization`.
+ * A `407` from an origin is returned untouched and unclosed (deviation from AUTH-25 recorded in
+ * `docs/deviations.md`; proxy credentials belong to the transport, never the API auth step). A
+ * cross-origin-marked hop answers no challenge (AUTH-29).
  *
  * AUTH-38 is satisfied structurally: `fn` is `async`, so the HTTPS-guard failure and any hook error
  * reach the caller as a rejected promise rather than a synchronous throw.
@@ -821,8 +805,7 @@ export function authStep(settings: AuthStepSettings): StepDescriptor {
       );
 
       const response = await fork()(outbound);
-      const status = response.status.code;
-      if (status !== 401 && status !== 407) return response;
+      if (response.status.code !== 401) return response;
 
       // AUTH-29, second half: the marker suppresses stamping for the WHOLE hop, not just the outbound
       // pass. Answering a challenge here would stamp exactly the credential `planOutbound` declined

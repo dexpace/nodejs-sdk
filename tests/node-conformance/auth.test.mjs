@@ -279,6 +279,31 @@ describe('challenge response lifecycle over Node Web Streams (AUTH-30/AUTH-31/AU
     assert.equal(challenged.cancelCount(), 0);
     assert.equal(response, challenged.response);
   });
+
+  it('returns an origin 407 open and unclosed without sending Proxy-Authorization (issue #193, AUTH-25 deviation)', async () => {
+    const challenged = challengeResponse(
+      407,
+      'Proxy-Authenticate',
+      'Basic realm="api"',
+    );
+    const transport = new FakeTransport([
+      challenged.response,
+      countingResponse(200).response,
+    ]);
+
+    const response = await runThrough(
+      authStep({credentials, tiers}),
+      transport,
+    );
+
+    assert.equal(transport.sendCount, 1);
+    assert.equal(challenged.cancelCount(), 0);
+    assert.equal(response, challenged.response);
+    assert.equal(
+      transport.calls[0].request.headers.get('Proxy-Authorization'),
+      undefined,
+    );
+  });
 });
 
 describe('single-flight cancellation over Node AbortSignal (AUTH-34)', () => {

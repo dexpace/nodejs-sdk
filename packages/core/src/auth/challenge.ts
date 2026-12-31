@@ -59,16 +59,14 @@ export interface ChallengeHandler {
   canHandle(challenge: Challenge): boolean;
 
   /**
-   * Produces the header VALUE only — the caller picks `Authorization` vs `Proxy-Authorization` from
-   * which challenge header the status actually carried (AUTH-25).
+   * Produces the header VALUE only — `auth-step.ts` writes it into `Authorization` on origin `401`
+   * challenges (deviation from AUTH-25 recorded in `docs/deviations.md`; origin `407` responses are
+   * returned untouched rather than answered with API credentials in `Proxy-Authorization`).
    *
    * There is deliberately no `isProxy` parameter. It was one, threaded from `auth-step.ts` through
    * `composing-handler.ts` into both implementations, and NEITHER read it: Basic's value is computed
    * once at construction and Digest's depends only on the challenge and the request-target, so the
-   * only test either could carry for the parameter was one asserting it changed nothing. AUTH-25's
-   * origin-vs-proxy choice lives entirely in `auth-step.ts`'s `answerHeaderName`, which is the one
-   * place that knows which challenge header the status carried. A future scheme whose VALUE differs
-   * by proxy-ness would add it back — and would then have something to assert about it.
+   * only test either could carry for the parameter was one asserting it changed nothing.
    *
    * @param challenge - the challenge being answered; `canHandle` has already passed.
    * @param request - the request being stamped. Optional so a handler needing neither method nor
