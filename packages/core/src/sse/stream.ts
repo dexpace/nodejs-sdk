@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/sse/stream.ts
 import type {Response} from '../http/response.js';
-import {BufferedSource} from '../io/buffered-source.js';
-import {IoError} from '../io/errors.js';
+import {IoError, SourceContractViolationError} from '../io/errors.js';
 import {suppress} from '../suppress.js';
 import type {SseEvent} from './event.js';
 import {SseStreamError} from './errors.js';
@@ -16,6 +15,16 @@ import {SseParser} from './parser.js';
  */
 export interface SseResource {
   close(): Promise<void>;
+}
+
+/**
+ * Internal pair of a Web Streams reader and synchronous parser driven by {@link (SseStream:class)}.
+ *
+ * @internal
+ */
+export interface SseStreamSource {
+  readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  readonly parser: SseParser;
 }
 
 /**
@@ -68,6 +77,7 @@ export interface SseStreamFromOptions extends SseStreamOptions {
  * @public
  */
 export class SseStream implements AsyncIterable<SseEvent> {
+  readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly #parser: SseParser;
   readonly #resource: SseResource;
   readonly #onReleaseFailure: (error: unknown) => void;
@@ -77,11 +87,12 @@ export class SseStream implements AsyncIterable<SseEvent> {
 
   /** @internal */
   constructor(
-    parser: SseParser,
+    source: SseStreamSource,
     resource: SseResource,
     options?: SseStreamOptions,
   ) {
-    this.#parser = parser;
+    this.#reader = source.reader;
+    this.#parser = source.parser;
     this.#resource = resource;
     this.#onReleaseFailure = options?.onReleaseFailure ?? (() => undefined);
   }
@@ -155,8 +166,25 @@ export class SseStream implements AsyncIterable<SseEvent> {
   }
 
   async #pullNext(): Promise<SseEvent | typeof SSE_END> {
+    for (;;) {
+      const buffered = this.#parser.nextEvent();
+      if (buffered !== undefined) return buffered;
+
+      const chunk = await this.#readChunk();
+      if (chunk === undefined) {
+        this.#parser.finish();
+        continue;
+      }
+      // Web Streams permits zero-length chunks; skip them rather than failing the stream (#148).
+      if (chunk.length === 0) continue;
+      this.#parser.feed(chunk);
+    }
+  }
+
+  async #readChunk(): Promise<Uint8Array | undefined> {
+    let result: {readonly done: boolean; readonly value?: unknown};
     try {
-      return await this.#parser.next();
+      result = await this.#reader.read();
     } catch (e: unknown) {
       // SSE-31: a close that tears the source down while this read was in flight surfaces here. Web
       // Streams rejects a pending read with a bare TypeError when its reader's lock is released; map it so
@@ -169,6 +197,18 @@ export class SseStream implements AsyncIterable<SseEvent> {
       }
       throw e;
     }
+    // Cancelling the reader while a read is in flight resolves `read()` with `{done: true}` rather than
+    // rejecting it; check `#closed` so SSE-31 still surfaces an `IoError` instead of a clean EOF.
+    if (this.#closed) {
+      throw new IoError('the SSE source was closed while a read was in flight');
+    }
+    if (result.done) return undefined;
+    if (!(result.value instanceof Uint8Array)) {
+      throw new SourceContractViolationError(
+        `source delivered a non-Uint8Array chunk (${typeof result.value})`,
+      );
+    }
+    return result.value;
   }
 
   /** SSE-30's automatic clean-terminal path: a failing release is reported out-of-band and swallowed. */
@@ -254,16 +294,16 @@ export function sseStreamFrom(
       'cannot open an SSE stream over a response with no body',
     );
   }
-  const source = BufferedSource.overStream(body);
-  const parser = new SseParser(source, {maxLineBytes: options?.maxLineBytes});
+  const parser = new SseParser({maxLineBytes: options?.maxLineBytes});
+  const reader = body.getReader();
   const unbind = {fn: (): void => undefined};
   const resource: SseResource = {
     async close(): Promise<void> {
       unbind.fn();
-      await closingBoth(source, response).close();
+      await closingBoth(reader, response).close();
     },
   };
-  const stream = new SseStream(parser, resource, options);
+  const stream = new SseStream({reader, parser}, resource, options);
   unbind.fn = bindAbort(stream, options?.signal, options?.onReleaseFailure);
   return stream;
 }
@@ -301,42 +341,57 @@ function bindAbort(
   };
 }
 
+/** Cancel the stream reader and release its lock even if cancellation rejects. */
+async function closeReader(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<void> {
+  try {
+    await reader.cancel();
+  } finally {
+    // `cancel()` cancels the stream; it never releases the reader's lock — only `releaseLock()` does,
+    // and without it `response.close()` would encounter a locked stream.
+    reader.releaseLock();
+  }
+}
+
 /**
  * Bundle the two things this function acquired into the **one** resource SSE-23 says the facade owns.
  *
- * Passing the bare `response` here would leak the `BufferedSource` — and worse than leak it: the source holds a
- * reader lock on `response.body`, and cancelling a `ReadableStream` that still has a locked reader throws
- * `TypeError`, so `response.close()` would fail on a real `Response` while passing happily against a
- * close-counting test double. Release order is reverse acquisition (source first, then response), per
- * `styleguide/typescript/13` §13.5.
+ * Passing the bare `response` here would leak the reader lock — cancelling a `ReadableStream` that still
+ * has a locked reader throws `TypeError`, so `response.close()` would fail on a real `Response` while
+ * passing happily against a close-counting test double. Release order is reverse acquisition (reader first,
+ * then response), per `styleguide/typescript/13` §13.5.
  *
  * Both closes always run — one failing must not skip the other — and if both fail the first stays primary with
  * the second attached as suppressed, matching every other release path in Phase 6.
  */
-function closingBoth(source: BufferedSource, response: Response): SseResource {
+function closingBoth(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  response: Response,
+): SseResource {
   return {
     async close(): Promise<void> {
-      let sourceFailure: unknown;
-      let sourceFailed = false;
+      let readerFailure: unknown;
+      let readerFailed = false;
       try {
-        await source.close();
+        await closeReader(reader);
       } catch (e: unknown) {
-        sourceFailure = e;
-        sourceFailed = true;
+        readerFailure = e;
+        readerFailed = true;
       }
       try {
         await response.close();
       } catch (responseFailure: unknown) {
-        if (sourceFailed) {
+        if (readerFailed) {
           throw suppress(
-            sourceFailure,
+            readerFailure,
             responseFailure,
-            'releasing the SSE source failed and releasing the response also failed',
+            'releasing the SSE reader failed and releasing the response also failed',
           );
         }
         throw responseFailure;
       }
-      if (sourceFailed) throw sourceFailure;
+      if (readerFailed) throw readerFailure;
     },
   };
 }

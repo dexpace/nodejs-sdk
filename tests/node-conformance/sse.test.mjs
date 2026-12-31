@@ -173,6 +173,90 @@ describe('SSE stream over Node Web Streams', () => {
     assert.throws(() => stream[Symbol.asyncIterator](), SseStreamError);
     void it1;
   });
+
+  it('skips empty Uint8Array chunks anywhere on real Node Web Streams (#148)', async () => {
+    const encoder = new TextEncoder();
+    const empty = new Uint8Array(0);
+    const body = streamOf(
+      empty,
+      Uint8Array.of(0xef),
+      empty,
+      Uint8Array.of(0xbb, 0xbf),
+      encoder.encode('data: first\r'),
+      empty,
+      empty,
+      encoder.encode('\n\ndata: '),
+      Uint8Array.of(0xf0, 0x9f),
+      empty,
+      Uint8Array.of(0x98, 0x80),
+      encoder.encode('\n\n'),
+      empty,
+    );
+
+    const events = [];
+    for await (const event of sseStreamFrom(responseOver(body))) {
+      events.push(event.data.join('\n'));
+    }
+    assert.deepEqual(events, ['first', '😀']);
+  });
+
+  it('handles a stream of only empty chunks cleanly on Node (#148)', async () => {
+    const body = streamOf(new Uint8Array(0), new Uint8Array(0));
+    const events = [];
+    for await (const event of sseStreamFrom(responseOver(body))) {
+      events.push(event);
+    }
+    assert.deepEqual(events, []);
+  });
+
+  it('parses chunk boundaries identically and scales pulls with chunks rather than bytes on Node (#126)', async () => {
+    const encoder = new TextEncoder();
+    const eventChunk = encoder.encode(
+      `data: ${'x'.repeat(192)}\n\n`.repeat(50),
+    );
+    let pulls = 0;
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls > 4) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(eventChunk);
+        },
+      },
+      {highWaterMark: 0},
+    );
+
+    let count = 0;
+    for await (const event of sseStreamFrom(responseOver(body))) {
+      assert.equal(event.data[0].length, 192);
+      count += 1;
+    }
+    assert.equal(count, 200);
+    // 4 data chunks + 1 EOF pull (5 total), NOT 40,000+ byte reads.
+    assert.equal(pulls, 5);
+  });
+
+  it('delivers valid events ahead of an oversized line in the same chunk on Node (SSE-19)', async () => {
+    const body = streamOf(`data: ok\n\ndata: ${'x'.repeat(64)}\n\n`);
+    const seen = [];
+    await assert.rejects(
+      async () => {
+        for await (const event of sseStreamFrom(responseOver(body), {
+          maxLineBytes: 16,
+        })) {
+          seen.push(event.data.join('\n'));
+        }
+      },
+      err => {
+        assert.equal(err.name, 'SseLineTooLongError');
+        return true;
+      },
+    );
+    assert.deepEqual(seen, ['ok']);
+  });
 });
 
 describe('typed SSE adapter on Node', () => {

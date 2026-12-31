@@ -6,11 +6,11 @@
 // SSE-30 (auto-terminal release failure swallowed vs explicit close propagating), SSE-31 (close during a
 // pending read surfaces as a read failure), SSE-32 (bodyless response), SSE-39 (no read-ahead).
 import {expect, test} from 'bun:test';
-import {BufferedSource} from '../io/buffered-source.js';
-import {IoError} from '../io/errors.js';
-import {suppress, type SuppressedErrorLike} from '../suppress.js';
+import {IoError, SourceContractViolationError} from '../io/errors.js';
+import type {SuppressedErrorLike} from '../suppress.js';
 import {SseStreamError} from './errors.js';
 import type {SseEvent} from './event.js';
+import {SseLineTooLongError} from './line-reader.js';
 import {SseParser} from './parser.js';
 import {SseStream, sseStreamFrom, type SseResource} from './stream.js';
 
@@ -25,14 +25,19 @@ function streamOver(
       controller.close();
     },
   });
-  const parser = new SseParser(BufferedSource.overStream(web));
   const resource = {
     async close(): Promise<void> {
       closeCount += 1;
       if (closeImpl !== undefined) await closeImpl();
     },
   };
-  return {stream: new SseStream(parser, resource), closes: () => closeCount};
+  return {
+    stream: new SseStream(
+      {reader: web.getReader(), parser: new SseParser()},
+      resource,
+    ),
+    closes: () => closeCount,
+  };
 }
 
 test('a fully consumed stream releases without an explicit close (SSE-24)', async () => {
@@ -115,7 +120,7 @@ test('a release failure on the clean-terminal path is swallowed, not thrown (SSE
     },
   });
   const stream = new SseStream(
-    new SseParser(BufferedSource.overStream(web)),
+    {reader: web.getReader(), parser: new SseParser()},
     {
       close(): Promise<void> {
         closeCount += 1;
@@ -144,12 +149,15 @@ test('a mid-stream read failure releases before propagating, with the close erro
   });
   let closeCount = 0;
   const closeFailure = new IoError('close failed too');
-  const stream = new SseStream(new SseParser(BufferedSource.overStream(web)), {
-    close(): Promise<void> {
-      closeCount += 1;
-      return Promise.reject(closeFailure);
+  const stream = new SseStream(
+    {reader: web.getReader(), parser: new SseParser()},
+    {
+      close(): Promise<void> {
+        closeCount += 1;
+        return Promise.reject(closeFailure);
+      },
     },
-  });
+  );
 
   let caught: unknown;
   try {
@@ -179,7 +187,7 @@ test('a release failure during an in-flight error is reported exactly once (SSE-
     },
   });
   const stream = new SseStream(
-    new SseParser(BufferedSource.overStream(web)),
+    {reader: web.getReader(), parser: new SseParser()},
     {
       close(): Promise<void> {
         closeCount += 1;
@@ -296,7 +304,7 @@ test('aborting the signal closes the stream, ending an idle iterator cleanly (SS
 
 test('sseStreamFrom releases the byte source as well as the response (SSE-23, SSE-32)', async () => {
   // docs/knowledge/harvested/sse-streaming.md:84 — the facade's release must reach `response.body.cancel()` exactly once.
-  // The BufferedSource holds the reader lock on that body, so unless the facade closes the *source*, a real
+  // The stream holds the reader lock on that body, so unless the facade cancels and releases the reader, a real
   // Response.close() would be cancelling a locked stream. A close-counting double cannot catch this; asserting
   // the body's own cancel hook fired is what does.
   let bodyCancelled = 0;
@@ -351,9 +359,12 @@ test('delivery is pull-based: no event is parsed before the consumer asks (SSE-3
     },
     {highWaterMark: 0},
   );
-  const stream = new SseStream(new SseParser(BufferedSource.overStream(web)), {
-    close: () => Promise.resolve(),
-  });
+  const stream = new SseStream(
+    {reader: web.getReader(), parser: new SseParser()},
+    {
+      close: () => Promise.resolve(),
+    },
+  );
 
   const iterator = stream[Symbol.asyncIterator]();
   const before = delivered;
@@ -375,13 +386,20 @@ test('close during a pending read surfaces as an IoError, releasing exactly once
       controller.enqueue(new TextEncoder().encode('data: a\n\n'));
     },
   });
-  const source = BufferedSource.overStream(web);
-  const stream = new SseStream(new SseParser(source), {
-    async close(): Promise<void> {
-      closeCount += 1;
-      await source.close();
+  const reader = web.getReader();
+  const stream = new SseStream(
+    {reader, parser: new SseParser()},
+    {
+      async close(): Promise<void> {
+        closeCount += 1;
+        try {
+          await reader.cancel();
+        } finally {
+          reader.releaseLock();
+        }
+      },
     },
-  });
+  );
 
   const iterator = stream[Symbol.asyncIterator]();
   const first = await iterator.next();
@@ -461,17 +479,14 @@ test('close() awaits in-flight quiet release and propagates any release error (S
     },
   };
 
+  const web = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: 1\n\n'));
+      controller.close();
+    },
+  });
   const stream = new SseStream(
-    new SseParser(
-      BufferedSource.overStream(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode('data: 1\n\n'));
-            controller.close();
-          },
-        }),
-      ),
-    ),
+    {reader: web.getReader(), parser: new SseParser()},
     resource,
   );
 
@@ -496,59 +511,27 @@ test('close() awaits in-flight quiet release and propagates any release error (S
   expect(releaseFinished).toBe(true);
 });
 
-test('closingBoth attaches response close failure as suppressed when source close also fails', async () => {
-  const sourceError = new Error('source failed');
+test('closingBoth attaches response close failure as suppressed when reader cancel also fails', async () => {
+  const readerError = new Error('reader failed');
   const responseError = new Error('response failed');
+  let lockReleased = false;
 
-  const failingSource = {
-    close() {
-      return Promise.reject(sourceError);
-    },
-  } as unknown as BufferedSource;
-
-  const failingResponse = {
-    body: new ReadableStream<Uint8Array>({
-      start(c) {
-        c.close();
+  const response = {
+    body: {
+      getReader() {
+        return {
+          read: () => Promise.resolve({done: true, value: undefined}),
+          cancel: () => Promise.reject(readerError),
+          releaseLock: () => {
+            lockReleased = true;
+          },
+        };
       },
-    }),
-    close() {
-      return Promise.reject(responseError);
     },
+    close: () => Promise.reject(responseError),
   } as unknown as Parameters<typeof sseStreamFrom>[0];
 
-  const stream = new SseStream(
-    new SseParser(
-      BufferedSource.overStream(
-        new ReadableStream<Uint8Array>({
-          start(c) {
-            c.close();
-          },
-        }),
-      ),
-    ),
-    {
-      async close(): Promise<void> {
-        let sourceFailure: unknown;
-        let sourceFailed = false;
-        try {
-          await failingSource.close();
-        } catch (e: unknown) {
-          sourceFailure = e;
-          sourceFailed = true;
-        }
-        try {
-          await failingResponse.close();
-        } catch (responseFailure: unknown) {
-          if (sourceFailed) {
-            throw suppress(sourceFailure, responseFailure, 'both failed');
-          }
-          throw responseFailure;
-        }
-        if (sourceFailed) throw sourceFailure;
-      },
-    },
-  );
+  const stream = sseStreamFrom(response);
 
   let caught: unknown;
   try {
@@ -556,8 +539,35 @@ test('closingBoth attaches response close failure as suppressed when source clos
   } catch (e: unknown) {
     caught = e;
   }
-  expect((caught as SuppressedErrorLike).error).toBe(sourceError);
+  expect(lockReleased).toBe(true);
+  expect((caught as SuppressedErrorLike).name).toBe('SuppressedError');
+  expect((caught as SuppressedErrorLike).error).toBe(readerError);
   expect((caught as SuppressedErrorLike).suppressed).toBe(responseError);
+});
+
+test('closingBoth propagates reader cancel failure when response close succeeds', async () => {
+  const readerError = new Error('reader failed alone');
+  let responseClosed = 0;
+
+  const response = {
+    body: {
+      getReader() {
+        return {
+          read: () => Promise.resolve({done: true, value: undefined}),
+          cancel: () => Promise.reject(readerError),
+          releaseLock: () => undefined,
+        };
+      },
+    },
+    close(): Promise<void> {
+      responseClosed += 1;
+      return Promise.resolve();
+    },
+  } as unknown as Parameters<typeof sseStreamFrom>[0];
+
+  const stream = sseStreamFrom(response);
+  await expect(stream.close()).rejects.toBe(readerError);
+  expect(responseClosed).toBe(1);
 });
 
 test('bindAbort routes release failure to onReleaseFailure', async () => {
@@ -587,4 +597,206 @@ test('bindAbort routes release failure to onReleaseFailure', async () => {
   await new Promise(r => setTimeout(r, 10));
 
   expect(releaseFailure).toBe(closeError);
+});
+
+test('sseStreamFrom with an already-aborted signal closes immediately and rejects iteration (SSE-27)', async () => {
+  let responseClosed = 0;
+  const controller = new AbortController();
+  controller.abort();
+
+  const response = {
+    body: new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('data: 1\n\n'));
+        c.close();
+      },
+    }),
+    close(): Promise<void> {
+      responseClosed += 1;
+      return Promise.resolve();
+    },
+  } as unknown as Parameters<typeof sseStreamFrom>[0];
+
+  const stream = sseStreamFrom(response, {signal: controller.signal});
+  await new Promise(r => setTimeout(r, 5));
+  expect(responseClosed).toBe(1);
+  expect(() => stream[Symbol.asyncIterator]()).toThrow(SseStreamError);
+});
+
+test('sseStreamFrom skips empty Uint8Array chunks anywhere in the stream (#148)', async () => {
+  const encoder = new TextEncoder();
+  const empty = new Uint8Array(0);
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(empty);
+      controller.enqueue(Uint8Array.of(0xef));
+      controller.enqueue(empty);
+      controller.enqueue(Uint8Array.of(0xbb, 0xbf));
+      controller.enqueue(encoder.encode('data: first\r'));
+      controller.enqueue(empty);
+      controller.enqueue(empty);
+      controller.enqueue(encoder.encode('\n\ndata: '));
+      controller.enqueue(Uint8Array.of(0xc3));
+      controller.enqueue(empty);
+      controller.enqueue(Uint8Array.of(0xbc));
+      controller.enqueue(encoder.encode('\n\n'));
+      controller.enqueue(empty);
+      controller.close();
+    },
+  });
+  const response = {
+    body,
+    close: () => Promise.resolve(),
+  } as unknown as Parameters<typeof sseStreamFrom>[0];
+
+  const seen: string[] = [];
+  for await (const event of sseStreamFrom(response)) {
+    seen.push(event.data.join('\n'));
+  }
+  expect(seen).toEqual(['first', 'ü']);
+});
+
+test('sseStreamFrom handles a stream consisting only of empty chunks (#148)', async () => {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(0));
+      controller.enqueue(new Uint8Array(0));
+      controller.close();
+    },
+  });
+  const response = {
+    body,
+    close: () => Promise.resolve(),
+  } as unknown as Parameters<typeof sseStreamFrom>[0];
+
+  const seen: SseEvent[] = [];
+  for await (const event of sseStreamFrom(response)) seen.push(event);
+  expect(seen).toEqual([]);
+});
+
+test('sseStreamFrom reads per chunk rather than per byte (#126)', async () => {
+  const eventLine = `data: ${'x'.repeat(192)}\n\n`;
+  const payload = new TextEncoder().encode(eventLine.repeat(200));
+  let readCalls = 0;
+
+  const chunks = [payload];
+  let idx = 0;
+  const response = {
+    body: {
+      getReader() {
+        return {
+          read(): Promise<{done: boolean; value: Uint8Array | undefined}> {
+            readCalls += 1;
+            const next = chunks[idx];
+            idx += 1;
+            if (next === undefined) {
+              return Promise.resolve({done: true, value: undefined});
+            }
+            return Promise.resolve({done: false, value: next});
+          },
+          cancel: () => Promise.resolve(),
+          releaseLock: () => undefined,
+        };
+      },
+    },
+    close: () => Promise.resolve(),
+  } as unknown as Parameters<typeof sseStreamFrom>[0];
+
+  let count = 0;
+  for await (const event of sseStreamFrom(response)) {
+    expect(event.data[0]?.length).toBe(192);
+    count += 1;
+  }
+  expect(count).toBe(200);
+  // 1 chunk + 1 EOF read — NOT 40,000+ byte reads.
+  expect(readCalls).toBe(2);
+});
+
+test('non-Uint8Array chunks fail with SourceContractViolationError and release once', async () => {
+  let closeCount = 0;
+  const badReader = {
+    read: () =>
+      Promise.resolve({
+        done: false,
+        value: 'not bytes' as unknown as Uint8Array,
+      }),
+    cancel: () => Promise.resolve(),
+    releaseLock: () => undefined,
+  } as unknown as ReadableStreamDefaultReader<Uint8Array>;
+
+  const stream = new SseStream(
+    {reader: badReader, parser: new SseParser()},
+    {
+      close(): Promise<void> {
+        closeCount += 1;
+        return Promise.resolve();
+      },
+    },
+  );
+
+  let caught: unknown;
+  try {
+    for await (const _event of stream) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+  expect(caught).toBeInstanceOf(SourceContractViolationError);
+  expect(closeCount).toBe(1);
+});
+
+test('a valid event ahead of an oversized line in the same chunk is delivered before SseLineTooLongError (SSE-19, SSE-39)', async () => {
+  const response = {
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(`data: ok\n\ndata: ${'x'.repeat(64)}\n\n`),
+        );
+        controller.close();
+      },
+    }),
+    close: () => Promise.resolve(),
+  } as unknown as Parameters<typeof sseStreamFrom>[0];
+
+  const seen: string[] = [];
+  let caught: unknown;
+  try {
+    for await (const event of sseStreamFrom(response, {maxLineBytes: 16})) {
+      seen.push(event.data.join('\n'));
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+  expect(seen).toEqual(['ok']);
+  expect(caught).toBeInstanceOf(SseLineTooLongError);
+});
+
+test('in-flight read rejecting with a non-IoError after close maps to IoError (SSE-31)', async () => {
+  let rejectRead: (err: unknown) => void = (): void => undefined;
+  const reader = {
+    read: () =>
+      new Promise<{done: boolean; value: Uint8Array | undefined}>(
+        (_resolve, reject) => {
+          rejectRead = reject;
+        },
+      ),
+    cancel: () => Promise.resolve(),
+    releaseLock: () => undefined,
+  } as unknown as ReadableStreamDefaultReader<Uint8Array>;
+
+  const stream = new SseStream(
+    {reader, parser: new SseParser()},
+    {
+      close(): Promise<void> {
+        rejectRead(new TypeError('reader lock released'));
+        return Promise.resolve();
+      },
+    },
+  );
+
+  const iterator = stream[Symbol.asyncIterator]();
+  const pending = iterator.next();
+  await stream.close();
+  await expect(pending).rejects.toBeInstanceOf(IoError);
 });
