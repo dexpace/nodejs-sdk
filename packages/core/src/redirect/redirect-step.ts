@@ -214,6 +214,7 @@ export function redirectStep(
       const visited = new Set<string>([seedUrl.href]);
       let request: Request = seedRequest;
       let redirectsFollowed = 0;
+      let crossedOrigin = false;
 
       for (;;) {
         const response = await fork()(request);
@@ -222,6 +223,7 @@ export function redirectStep(
           seedOrigin,
           visited,
           redirectsFollowed,
+          crossedOrigin,
         };
         const decision = await decideOrClose(response, context, settings);
 
@@ -252,6 +254,7 @@ export function redirectStep(
         await response.close();
         visited.add(decision.nextRequest.url.href);
         redirectsFollowed += 1;
+        crossedOrigin = decision.crossOrigin;
         request = decision.nextRequest;
       }
     },

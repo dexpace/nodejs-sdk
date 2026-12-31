@@ -31,6 +31,7 @@ import type {StepDescriptor} from '../pipeline/step.js';
 import type {Transport} from '../seams/transport.js';
 import type {SuppressedErrorLike} from '../suppress.js';
 import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
+import {CROSS_ORIGIN_MARKER_HEADER} from './cross-origin.js';
 import {NonReplayableBodyError, SchemeDowngradeError} from './errors.js';
 import {REDIRECT_STEP_TYPE, redirectStep} from './redirect-step.js';
 import type {RedirectSettings} from './settings.js';
@@ -411,9 +412,9 @@ describe("redirectStep -- REDIR-22(b)'s other named trigger, and concurrency", (
   });
 
   test('one descriptor drives concurrent calls without sharing loop state', async () => {
-    // Every piece of per-call state -- `visited`, `redirectsFollowed`, `request`, `seedOrigin` -- is a
-    // local inside `fn`, so a single installed descriptor is safe under concurrency. The same property
-    // 5a asserts for its own engine (RETRY-42/RECOV-28).
+    // Every piece of per-call state -- `visited`, `redirectsFollowed`, `crossedOrigin`, `request`,
+    // `seedOrigin` -- is a local inside `fn`, so a single installed descriptor is safe under
+    // concurrency. The same property 5a asserts for its own engine (RETRY-42/RECOV-28).
     const step = redirectStep();
     const drive = async (host: string): Promise<string | undefined> => {
       const hop = countingResponse(301);
@@ -728,5 +729,129 @@ describe('REDIR-28/XCUT-19: the rejection record never carries a raw URL', () =>
     expect(record?.has('cause')).toBe(false);
     expect(record?.get('url.full')).toBe(REDACTED_SEED);
     expectNoSecret(record, SECRETS);
+  });
+});
+
+function driveChain(
+  seed: Request,
+  locations: readonly string[],
+  step: StepDescriptor = redirectStep(),
+): Promise<FakeTransport> {
+  const transport = new FakeTransport([
+    ...locations.map(loc => withLocation(countingResponse(302).response, loc)),
+    countingResponse(200).response,
+  ]);
+  return new Cursor({
+    steps: [step],
+    transport,
+    request: seed,
+    context: aRequestContext(seed),
+  })
+    .advance()
+    .then(() => transport);
+}
+
+describe('redirectStep -- sticky cross-origin suppression (issue #189, REDIR-8/REDIR-11)', () => {
+  test('A -> B -> A keeps the cross-origin marker and stripped credentials on return to seed origin', async () => {
+    const seed = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .headers(
+        Headers.newBuilder()
+          .add('Authorization', 'Bearer caller')
+          .add('Cookie', 'sid=abc')
+          .add('Proxy-Authorization', 'Basic cHJveHk=')
+          .build(),
+      )
+      .build();
+    const transport = await driveChain(seed, [
+      'https://evil.test/x',
+      'https://api.example.com/admin/export',
+    ]);
+
+    expect(transport.calls).toHaveLength(3);
+    expect(
+      transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+    for (const hop of [transport.calls[1], transport.calls[2]]) {
+      expect(hop?.request.headers.get(CROSS_ORIGIN_MARKER_HEADER)).toBe('1');
+      expect(hop?.request.headers.get('Authorization')).toBeUndefined();
+      expect(hop?.request.headers.get('Cookie')).toBeUndefined();
+      expect(hop?.request.headers.get('Proxy-Authorization')).toBeUndefined();
+    }
+  });
+
+  test('A -> B -> B -> A keeps the marker across foreign sub-hops and return to seed origin', async () => {
+    const seed = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .build();
+    const transport = await driveChain(seed, [
+      'https://evil.test/one',
+      'https://evil.test/two',
+      'https://api.example.com/admin/export',
+    ]);
+
+    expect(transport.calls).toHaveLength(4);
+    expect(
+      transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+    for (const hop of transport.calls.slice(1)) {
+      expect(hop.request.headers.get(CROSS_ORIGIN_MARKER_HEADER)).toBe('1');
+    }
+  });
+});
+
+describe('redirectStep -- same-origin control and sticky flag concurrency (issue #189)', () => {
+  test('A -> A -> A never sets the cross-origin marker and preserves Cookie', async () => {
+    const seed = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .headers(
+        Headers.newBuilder()
+          .add('Authorization', 'Bearer caller')
+          .add('Cookie', 'sid=abc')
+          .build(),
+      )
+      .build();
+    const transport = await driveChain(seed, [
+      'https://api.example.com/mid',
+      'https://api.example.com/final',
+    ]);
+
+    expect(transport.calls).toHaveLength(3);
+    for (const call of transport.calls) {
+      expect(call.request.headers.has(CROSS_ORIGIN_MARKER_HEADER)).toBe(false);
+      expect(call.request.headers.get('Cookie')).toBe('sid=abc');
+    }
+    expect(
+      transport.calls[1]?.request.headers.get('Authorization'),
+    ).toBeUndefined();
+    expect(
+      transport.calls[2]?.request.headers.get('Authorization'),
+    ).toBeUndefined();
+  });
+
+  test('sticky crossedOrigin state does not leak across concurrent calls on one descriptor', async () => {
+    const step = redirectStep();
+    const seed = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .build();
+    const [boomerang, sameOrigin] = await Promise.all([
+      driveChain(
+        seed,
+        ['https://evil.test/x', 'https://api.example.com/admin/export'],
+        step,
+      ),
+      driveChain(
+        seed,
+        ['https://api.example.com/mid', 'https://api.example.com/final'],
+        step,
+      ),
+    ]);
+
+    expect(
+      boomerang.calls[2]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(true);
+    expect(
+      sameOrigin.calls[2]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
   });
 });

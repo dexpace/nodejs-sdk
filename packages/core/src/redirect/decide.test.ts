@@ -111,6 +111,7 @@ function contextFor(
     seedOrigin: originOf(request.url),
     visited: new Set([request.url.href]),
     redirectsFollowed: 0,
+    crossedOrigin: false,
     ...overrides,
   };
 }
@@ -542,6 +543,7 @@ describe('scheme-downgrade guard', () => {
       seedOrigin: originOf(new URL('http://example.com/a')),
       visited: new Set(['http://example.com/a', 'https://example.com/mid']),
       redirectsFollowed: 1,
+      crossedOrigin: true,
     };
     const decision = decide(
       aResponse(302, 'http://example.com/b'),
@@ -961,5 +963,115 @@ describe('the followed request carries the body instance itself', () => {
     expect(decision.kind).toBe('follow');
     if (decision.kind === 'follow')
       expect(decision.nextRequest.body).toBe(body);
+  });
+});
+
+describe('sticky cross-origin flag (issue #189, REDIR-8/REDIR-11 deviation)', () => {
+  const seedOrigin = originOf(new URL('https://api.example.com/start'));
+  const visited = new Set([
+    'https://api.example.com/start',
+    'https://evil.test/x',
+  ]);
+
+  test('when crossedOrigin is true, returning to seedOrigin stays crossOrigin, strips credentials, and keeps the marker', () => {
+    const headers = Headers.newBuilder()
+      .add('Authorization', 'Bearer leaked')
+      .add('Cookie', 'sid=abc')
+      .add('Proxy-Authorization', 'Basic cHJveHk=')
+      .build();
+    const decision = decide(
+      aResponse(302, 'https://api.example.com/admin/export'),
+      {
+        currentRequest: aRequest({url: 'https://evil.test/x', headers}),
+        seedOrigin,
+        visited,
+        redirectsFollowed: 1,
+        crossedOrigin: true,
+      },
+      redirectSettings(),
+    );
+
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.crossOrigin).toBe(true);
+      expect(decision.nextRequest.headers.get(CROSS_ORIGIN_MARKER_HEADER)).toBe(
+        '1',
+      );
+      expect(decision.nextRequest.headers.get('Authorization')).toBeUndefined();
+      expect(decision.nextRequest.headers.get('Cookie')).toBeUndefined();
+      expect(
+        decision.nextRequest.headers.get('Proxy-Authorization'),
+      ).toBeUndefined();
+    }
+  });
+});
+
+describe('sticky cross-origin flag -- 303 rebuild and multi-hop chain (issue #189)', () => {
+  test('when crossedOrigin is true, a 303 rebuild returning to seedOrigin still carries the marker', () => {
+    const seedOrigin = originOf(new URL('https://api.example.com/start'));
+    const decision = decide(
+      aResponse(303, 'https://api.example.com/admin/export'),
+      {
+        currentRequest: aRequest({
+          method: 'POST',
+          url: 'https://evil.test/x',
+          headers: Headers.newBuilder()
+            .add('Cookie', 'sid=abc')
+            .add('Content-Type', 'application/json')
+            .build(),
+        }),
+        seedOrigin,
+        visited: new Set([
+          'https://api.example.com/start',
+          'https://evil.test/x',
+        ]),
+        redirectsFollowed: 1,
+        crossedOrigin: true,
+      },
+      redirectSettings({allow303: true}),
+    );
+
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.crossOrigin).toBe(true);
+      expect(decision.nextRequest.method).toBe('GET');
+      expect(decision.nextRequest.headers.get(CROSS_ORIGIN_MARKER_HEADER)).toBe(
+        '1',
+      );
+      expect(decision.nextRequest.headers.get('Cookie')).toBeUndefined();
+      expect(decision.nextRequest.headers.get('Content-Type')).toBeUndefined();
+    }
+  });
+
+  test('threading decision.crossOrigin across A -> B -> A latches crossOrigin true on hop 2', () => {
+    const seed = aRequest({url: 'https://api.example.com/start'});
+    const seedOrigin = originOf(seed.url);
+    const hop1 = decide(
+      aResponse(302, 'https://evil.test/x'),
+      contextFor(seed, {seedOrigin}),
+      redirectSettings(),
+    );
+    expect(hop1.kind).toBe('follow');
+    if (hop1.kind !== 'follow') return;
+    expect(hop1.crossOrigin).toBe(true);
+
+    const hop2 = decide(
+      aResponse(302, 'https://api.example.com/admin/export'),
+      {
+        currentRequest: hop1.nextRequest,
+        seedOrigin,
+        visited: new Set([seed.url.href, hop1.nextRequest.url.href]),
+        redirectsFollowed: 1,
+        crossedOrigin: hop1.crossOrigin,
+      },
+      redirectSettings(),
+    );
+    expect(hop2.kind).toBe('follow');
+    if (hop2.kind === 'follow') {
+      expect(hop2.crossOrigin).toBe(true);
+      expect(hop2.nextRequest.headers.get(CROSS_ORIGIN_MARKER_HEADER)).toBe(
+        '1',
+      );
+    }
   });
 });

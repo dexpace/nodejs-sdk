@@ -19,7 +19,10 @@ import type {RedirectCondition, RedirectSettings} from './settings.js';
  * parameters against the codebase's `max-params: 3`.
  *
  * `seedOrigin` is the ORIGINAL request's origin and never advances with the chain (REDIR-8); `visited`
- * is the step's live cycle-detection set, seeded with the seed request's URI (REDIR-16).
+ * is the step's live cycle-detection set, seeded with the seed request's URI (REDIR-16); `crossedOrigin`
+ * latches `true` once any earlier hop in the chain left `seedOrigin`, so a later hop redirecting back
+ * to `seedOrigin` cannot restore credentials (issue #189; deliberate deviation from REDIR-8/REDIR-11
+ * recorded in `docs/deviations.md`).
  *
  * @internal
  */
@@ -28,6 +31,7 @@ export interface RedirectContext {
   readonly seedOrigin: Origin;
   readonly visited: ReadonlySet<string>;
   readonly redirectsFollowed: number;
+  readonly crossedOrigin: boolean;
 }
 
 /**
@@ -201,7 +205,8 @@ function buildFollowRequest(current: Request, plan: FollowPlan): Request {
  *    catches a single transition wherever it happens, while cross-origin must stay anchored to the
  *    origin the credential was attached at, for the whole chain.
  * 7. **Body-replayability gate** (REDIR-6); 303 is exempt because it drops the body.
- * 8. **Cross-origin determination** (REDIR-8) and header construction for the next hop.
+ * 8. **Cross-origin determination** (REDIR-8, latched sticky once crossed -- issue #189) and header
+ *    construction for the next hop.
  *
  * **Scope of the predicate override.** REDIR-20's "MUST fully override the built-in decision" is read
  * here as scoped to the code/method eligibility question only -- not as license to bypass steps 4-7's
@@ -211,7 +216,8 @@ function buildFollowRequest(current: Request, plan: FollowPlan): Request {
  * predicate's answer. Recorded in the design doc's Deviation Ledger.
  *
  * @param response - the hop's response.
- * @param context - the current request, the seed origin, the live visited set, and the hop count.
+ * @param context - the current request, the seed origin, the live visited set, the hop count, and
+ *   whether an earlier hop already left the seed origin.
  * @param settings - the validated redirect policy.
  * @returns whether to follow, return the current response, or fail.
  *
@@ -226,7 +232,13 @@ export function decide(
     return RETURN_CURRENT['not-a-redirect'];
   }
 
-  const {currentRequest, seedOrigin, visited, redirectsFollowed} = context;
+  const {
+    currentRequest,
+    seedOrigin,
+    visited,
+    redirectsFollowed,
+    crossedOrigin,
+  } = context;
   // REDIR-20: the snapshot is defensively COPIED, not merely typed `ReadonlySet`. `visited` is the
   // step's LIVE cycle-detection set, and the type annotation is erased at runtime -- a predicate that
   // casts it away could otherwise pre-seed or clear loop detection for the rest of the call. The spec's
@@ -271,7 +283,9 @@ export function decide(
     return {kind: 'fail', error: new NonReplayableBodyError(target.href)};
   }
 
-  const crossOrigin = isCrossOrigin(seedOrigin, target);
+  // Once a chain has left the seed origin, stay cross-origin for all remaining hops so a foreign
+  // host cannot choose an authenticated path on the original origin by redirecting back (issue #189).
+  const crossOrigin = crossedOrigin || isCrossOrigin(seedOrigin, target);
   return {
     kind: 'follow',
     nextRequest: buildFollowRequest(currentRequest, {

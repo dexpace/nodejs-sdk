@@ -72,9 +72,13 @@ describe('originOf / isCrossOrigin', () => {
   });
 
   test('comparison is against the SEED, not a previous hop', () => {
-    // simulates: seed(example.com) -> hop1(other.example, cross-origin) -> hop2(example.com again).
-    // Anchored to the seed, hop2 is same-origin again -- which is exactly why the comparison must not
-    // walk hop to hop: a foreign host must not be able to hand the credential back to its own origin.
+    // `isCrossOrigin` compares a single target against the fixed seed origin (so a foreign host
+    // redirecting to another path on itself stays cross-origin). Chain-level stickiness for a
+    // foreign host redirecting back to the seed origin (A -> B -> A) is enforced in `decide()` /
+    // `redirectStep` via `RedirectContext.crossedOrigin` (issue #189).
+    expect(isCrossOrigin(seed, new URL('https://other.example/sub'))).toBe(
+      true,
+    );
     expect(isCrossOrigin(seed, new URL('https://example.com/final'))).toBe(
       false,
     );

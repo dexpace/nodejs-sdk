@@ -6,6 +6,7 @@
 // AUTH-29's marker-CONSUMPTION side (5b produced the marker and routed consumption here), OBS-29 +
 // CTX-16 (the preset forwards an instrumentation bundle and an operation name to the built pipeline).
 import {describe, expect, test} from 'bun:test';
+import {Headers} from '../http/headers.js';
 import {Request} from '../http/request.js';
 import type {Response} from '../http/response.js';
 import {
@@ -21,7 +22,12 @@ import {withRedirect} from '../redirect/strip-marker-step.js';
 import {RETRY_STEP_TYPE} from '../retry/retry-step.js';
 import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
 import {AUTH_STEP_TYPE} from './auth-step.js';
-import {createBearerToken} from './credential.js';
+import {
+  ApiKeyCredential,
+  BasicCredential,
+  DigestCredential,
+  createBearerToken,
+} from './credential.js';
 import {createAuthDescriptor} from './descriptor.js';
 import {standardResilience, type StandardResilienceOptions} from './preset.js';
 import {createAuthRequirement} from './requirement.js';
@@ -42,18 +48,20 @@ function withLocation(response: Response, location: string): Response {
     .build();
 }
 
-function bearerOptions(): StandardResilienceOptions {
+function bearerAuth(): NonNullable<StandardResilienceOptions['auth']> {
   return {
-    auth: {
-      credentials: {
-        bearer: {
-          provider: () => Promise.resolve(createBearerToken('tok', 60_000)),
-        },
+    credentials: {
+      bearer: {
+        provider: () => Promise.resolve(createBearerToken('tok', 60_000)),
       },
-      tiers: {client: createAuthDescriptor([createAuthRequirement('OAUTH2')])},
-      clock: {now: () => 0},
     },
+    tiers: {client: createAuthDescriptor([createAuthRequirement('OAUTH2')])},
+    clock: {now: () => 0},
   };
+}
+
+function bearerOptions(): StandardResilienceOptions {
+  return {auth: bearerAuth()};
 }
 
 describe('standardResilience', () => {
@@ -104,40 +112,283 @@ describe('standardResilience', () => {
   });
 });
 
-describe('standardResilience with redirects (PIPE-2 + AUTH-29, jointly with 5b)', () => {
-  test('joint conformance (PIPE-2 + AUTH-29): credential absent on the cross-origin hop, restamped on return to same-origin', async () => {
-    const toCrossOrigin = withLocation(
-      countingResponse(302).response,
-      'https://evil.example/mid',
-    );
-    const backToSeedOrigin = withLocation(
-      countingResponse(302).response,
-      'https://example.com/final',
-    );
-    const finalHop = countingResponse(200);
-    const transport = new FakeTransport([
-      toCrossOrigin,
-      backToSeedOrigin,
-      finalHop.response,
-    ]);
+function redirectChain(
+  locations: readonly string[],
+  terminal: readonly Response[] = [countingResponse(200).response],
+): FakeTransport {
+  return new FakeTransport([
+    ...locations.map(loc => withLocation(countingResponse(302).response, loc)),
+    ...terminal,
+  ]);
+}
 
-    const runtime = standardResilience(transport, bearerOptions());
-    const response = await runtime.send(aRequest());
+function withWwwAuthenticate(
+  response: Response,
+  headerValue: string,
+): Response {
+  return response
+    .newBuilder()
+    .headers(
+      response.headers
+        .newBuilder()
+        .setInbound('WWW-Authenticate', headerValue)
+        .build(),
+    )
+    .build();
+}
+
+const BOOMERANG_HOPS = [
+  'https://evil.test/x',
+  'https://api.example.com/admin/export',
+] as const;
+const SAME_ORIGIN_HOPS = [
+  'https://api.example.com/mid',
+  'https://api.example.com/final',
+] as const;
+
+describe('standardResilience with redirects (PIPE-2 + AUTH-29, jointly with 5b)', () => {
+  test('joint conformance (PIPE-2): same-origin chain re-stamps credentials on every hop', async () => {
+    const finalHop = countingResponse(200);
+    const transport = redirectChain(SAME_ORIGIN_HOPS, [finalHop.response]);
+
+    const response = await standardResilience(transport, bearerOptions()).send(
+      aRequest('https://api.example.com/start'),
+    );
 
     expect(transport.calls).toHaveLength(3);
-    // Seed hop: same-origin, stamped.
+    // Every hop stays on the seed origin: redirect strips Authorization (REDIR-7) and authStep
+    // re-stamps it on every hop, proving auth executes PER HOP (PIPE-2).
+    for (const call of transport.calls) {
+      expect(call.request.headers.get('Authorization')).toBe('Bearer tok');
+    }
+    expect(response).toBe(finalHop.response);
+  });
+
+  test('joint conformance (AUTH-29, issue #189): cross-origin suppression stays sticky on return to seed origin', async () => {
+    const finalHop = countingResponse(200);
+    const transport = redirectChain(BOOMERANG_HOPS, [finalHop.response]);
+
+    const response = await standardResilience(transport, bearerOptions()).send(
+      aRequest('https://api.example.com/start'),
+    );
+
+    expect(transport.calls).toHaveLength(3);
     expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
       'Bearer tok',
     );
-    // Cross-origin hop: suppressed (AUTH-29).
     expect(
       transport.calls[1]?.request.headers.get('Authorization'),
     ).toBeUndefined();
-    // Back to the seed origin: re-stamped, proving auth re-runs PER HOP (PIPE-2).
-    expect(transport.calls[2]?.request.headers.get('Authorization')).toBe(
+    expect(
+      transport.calls[2]?.request.headers.get('Authorization'),
+    ).toBeUndefined();
+    for (const call of transport.calls) {
+      expect(call.request.headers.has(CROSS_ORIGIN_MARKER_HEADER)).toBe(false);
+    }
+    expect(response).toBe(finalHop.response);
+  });
+});
+
+describe('standardResilience sticky cross-origin: API key (issue #189)', () => {
+  test('API key (custom header) is suppressed on A -> B -> A and stamped on A -> A -> A', async () => {
+    const options: StandardResilienceOptions = {
+      auth: {
+        credentials: {
+          apiKey: {
+            credential: new ApiKeyCredential('KEY-SECRET'),
+            headerName: 'X-Api-Key',
+          },
+        },
+        tiers: {
+          client: createAuthDescriptor([createAuthRequirement('API_KEY')]),
+        },
+      },
+    };
+    const boomerang = redirectChain(BOOMERANG_HOPS);
+    await standardResilience(boomerang, options).send(
+      aRequest('https://api.example.com/start'),
+    );
+    expect(boomerang.calls[0]?.request.headers.get('X-Api-Key')).toBe(
+      'KEY-SECRET',
+    );
+    expect(
+      boomerang.calls[1]?.request.headers.get('X-Api-Key'),
+    ).toBeUndefined();
+    expect(
+      boomerang.calls[2]?.request.headers.get('X-Api-Key'),
+    ).toBeUndefined();
+
+    const sameOrigin = redirectChain(SAME_ORIGIN_HOPS);
+    await standardResilience(sameOrigin, options).send(
+      aRequest('https://api.example.com/start'),
+    );
+    expect(sameOrigin.calls[2]?.request.headers.get('X-Api-Key')).toBe(
+      'KEY-SECRET',
+    );
+  });
+});
+
+describe('standardResilience sticky cross-origin: Basic (issue #189)', () => {
+  test('Basic 401 challenge is NOT answered after A -> B -> A, but IS answered on A -> A -> A', async () => {
+    const options: StandardResilienceOptions = {
+      auth: {
+        credentials: {basic: new BasicCredential('alice', 'hunter2')},
+        tiers: {client: createAuthDescriptor([createAuthRequirement('BASIC')])},
+      },
+    };
+    const challenge = countingResponse(401);
+    const boomerang = redirectChain(BOOMERANG_HOPS, [
+      withWwwAuthenticate(challenge.response, 'Basic realm="api"'),
+      countingResponse(200).response,
+    ]);
+    const res = await standardResilience(boomerang, options).send(
+      aRequest('https://api.example.com/start'),
+    );
+    expect(boomerang.sendCount).toBe(3);
+    expect(res.status.code).toBe(401);
+    expect(challenge.cancelCount()).toBe(0);
+
+    const sameOrigin = redirectChain(SAME_ORIGIN_HOPS, [
+      withWwwAuthenticate(countingResponse(401).response, 'Basic realm="api"'),
+      countingResponse(200).response,
+    ]);
+    const ok = await standardResilience(sameOrigin, options).send(
+      aRequest('https://api.example.com/start'),
+    );
+    expect(sameOrigin.sendCount).toBe(4);
+    expect(ok.status.code).toBe(200);
+    expect(
+      sameOrigin.calls[3]?.request.headers.get('Authorization'),
+    ).toStartWith('Basic ');
+  });
+});
+
+describe('standardResilience sticky cross-origin: Digest and challengeHook (issue #189)', () => {
+  test('Digest 401 challenge is NOT answered after A -> B -> A, but IS answered on A -> A -> A', async () => {
+    const options: StandardResilienceOptions = {
+      auth: {
+        credentials: {digest: new DigestCredential('alice', 'hunter2')},
+        tiers: {
+          client: createAuthDescriptor([createAuthRequirement('DIGEST')]),
+        },
+      },
+    };
+    const wwwAuth =
+      'Digest realm="api", nonce="abc123", qop="auth", algorithm=SHA-256';
+    const challenge = countingResponse(401);
+    const boomerang = redirectChain(BOOMERANG_HOPS, [
+      withWwwAuthenticate(challenge.response, wwwAuth),
+      countingResponse(200).response,
+    ]);
+    const res = await standardResilience(boomerang, options).send(
+      aRequest('https://api.example.com/start'),
+    );
+    expect(boomerang.sendCount).toBe(3);
+    expect(res.status.code).toBe(401);
+    expect(challenge.cancelCount()).toBe(0);
+
+    const sameOrigin = redirectChain(SAME_ORIGIN_HOPS, [
+      withWwwAuthenticate(countingResponse(401).response, wwwAuth),
+      countingResponse(200).response,
+    ]);
+    const ok = await standardResilience(sameOrigin, options).send(
+      aRequest('https://api.example.com/start'),
+    );
+    expect(sameOrigin.sendCount).toBe(4);
+    expect(ok.status.code).toBe(200);
+    expect(
+      sameOrigin.calls[3]?.request.headers.get('Authorization'),
+    ).toStartWith('Digest ');
+  });
+
+  test('custom challengeHook is NOT invoked on a 401 after A -> B -> A', async () => {
+    let hookCalls = 0;
+    const transport = redirectChain(BOOMERANG_HOPS, [
+      withWwwAuthenticate(countingResponse(401).response, 'Bearer realm="api"'),
+      countingResponse(200).response,
+    ]);
+    const res = await standardResilience(transport, {
+      auth: {
+        ...bearerAuth(),
+        challengeHook: (_res, req) => {
+          hookCalls += 1;
+          return Promise.resolve(req);
+        },
+      },
+    }).send(aRequest('https://api.example.com/start'));
+
+    expect(res.status.code).toBe(401);
+    expect(hookCalls).toBe(0);
+    expect(transport.sendCount).toBe(3);
+  });
+});
+
+describe('standardResilience sticky cross-origin: multi-hop and retries (issue #189)', () => {
+  test('A -> B -> B -> A and retries on hop 4 stay credential-free; caller headers stay stripped', async () => {
+    const transport = redirectChain(
+      [
+        'https://evil.test/one',
+        'https://evil.test/two',
+        'https://api.example.com/admin/export',
+      ],
+      [countingResponse(503).response, countingResponse(200).response],
+    );
+    const seed = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .headers(
+        Headers.newBuilder()
+          .add('Cookie', 'sid=caller')
+          .add('Proxy-Authorization', 'Basic cHJveHk=')
+          .build(),
+      )
+      .build();
+    const runtime = standardResilience(transport, {
+      ...bearerOptions(),
+      retry: {
+        settings: {maxAttempts: 2},
+        delayOverride: () => 0,
+      },
+    });
+    const res = await runtime.send(seed);
+
+    expect(res.status.code).toBe(200);
+    expect(transport.calls).toHaveLength(5);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
       'Bearer tok',
     );
-    expect(response).toBe(finalHop.response);
+    expect(transport.calls[0]?.request.headers.get('Cookie')).toBe(
+      'sid=caller',
+    );
+    for (const hop of transport.calls.slice(1)) {
+      expect(hop.request.headers.get('Authorization')).toBeUndefined();
+      expect(hop.request.headers.get('Cookie')).toBeUndefined();
+      expect(hop.request.headers.get('Proxy-Authorization')).toBeUndefined();
+      expect(hop.request.headers.has(CROSS_ORIGIN_MARKER_HEADER)).toBe(false);
+    }
+  });
+});
+
+describe('standardResilience sticky cross-origin: scheme bounce (issue #189)', () => {
+  test('HTTPS -> HTTP (allowed) -> HTTPS keeps credentials suppressed on return to HTTPS', async () => {
+    const transport = redirectChain([
+      'http://api.example.com/mid',
+      'https://api.example.com/admin/export',
+    ]);
+    await standardResilience(transport, {
+      ...bearerOptions(),
+      redirect: {allowSchemeDowngrade: true},
+    }).send(aRequest('https://api.example.com/start'));
+
+    expect(transport.calls).toHaveLength(3);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'Bearer tok',
+    );
+    expect(
+      transport.calls[1]?.request.headers.get('Authorization'),
+    ).toBeUndefined();
+    expect(
+      transport.calls[2]?.request.headers.get('Authorization'),
+    ).toBeUndefined();
   });
 });
 

@@ -95,6 +95,11 @@ function route(
       res.writeHead(302, {location: `${crossOrigin}/echo`});
       res.end();
       return;
+    case '/redirect-cross-origin-return':
+      // Bounces primary -> secondary -> primary/echo via secondary's /redirect-cross-origin.
+      res.writeHead(302, {location: `${crossOrigin}/redirect-cross-origin`});
+      res.end();
+      return;
     case '/redirect-secret-target': {
       // A method-preserving 307 whose Location carries a credential-shaped query value, echoed back
       // from the caller's own `?secret=` so the test owns the string it then greps the log for.
