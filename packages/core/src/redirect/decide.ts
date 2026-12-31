@@ -6,6 +6,9 @@ import type {Request} from '../http/request.js';
 import type {Response} from '../http/response.js';
 import {isEligibleByCode, isRecognizedRedirect} from './codes.js';
 import {
+  CROSS_ORIGIN_MARKER_HEADER,
+  NEVER_FORWARD_CROSS_ORIGIN,
+  SAFE_CROSS_ORIGIN_HEADERS,
   clearCrossOriginMarker,
   isCrossOrigin,
   withCrossOriginMarker,
@@ -68,6 +71,7 @@ export type Decision =
       readonly kind: 'follow';
       readonly nextRequest: Request;
       readonly crossOrigin: boolean;
+      readonly droppedHeaders: readonly string[];
     }
   | {readonly kind: 'return-current'; readonly reason: RedirectStopReason}
   | {readonly kind: 'fail'; readonly error: Error};
@@ -144,40 +148,113 @@ function stripContentHeaders(headers: Headers): Headers {
   return builder.build();
 }
 
+const EMPTY_DROPPED_HEADERS: readonly string[] = Object.freeze([]);
+
+interface NextHopHeaders {
+  readonly headers: Headers;
+  readonly droppedHeaders: readonly string[];
+}
+
+function buildExtraAllowed(
+  crossOriginHeaders: readonly string[] | undefined,
+): ReadonlySet<string> | undefined {
+  if (crossOriginHeaders === undefined || crossOriginHeaders.length === 0) {
+    return undefined;
+  }
+  const allowed = new Set<string>();
+  for (const name of crossOriginHeaders) {
+    const lower = name.trim().toLowerCase();
+    if (lower !== '' && !NEVER_FORWARD_CROSS_ORIGIN.has(lower)) {
+      allowed.add(lower);
+    }
+  }
+  return allowed;
+}
+
+function isAllowedCrossOrigin(
+  lowerName: string,
+  extraAllowed: ReadonlySet<string> | undefined,
+): boolean {
+  if (NEVER_FORWARD_CROSS_ORIGIN.has(lowerName)) return false;
+  return (
+    SAFE_CROSS_ORIGIN_HEADERS.has(lowerName) ||
+    (extraAllowed?.has(lowerName) ?? false)
+  );
+}
+
 /**
  * REDIR-7: `Authorization` is stripped on EVERY re-issue, same-origin and the 303 rebuild included.
- * REDIR-9/REDIR-10: `Cookie` and `Proxy-Authorization` are origin-scoped, so they survive a same-origin
- * hop and are stripped cross-origin. REDIR-11(a): the marker is cleared before it is conditionally set,
- * so a forged or stale inbound copy can never survive a hop that should not carry it.
+ * REDIR-9 (deviation, #186): on a cross-origin hop, only headers on `SAFE_CROSS_ORIGIN_HEADERS`
+ * plus any caller-configured `crossOriginHeaders` are forwarded; every other header — including
+ * `Cookie`, `Proxy-Authorization`, and non-standard credential headers such as `X-Api-Key` — is
+ * stripped, and its lower-cased name is reported in `droppedHeaders`. `NEVER_FORWARD_CROSS_ORIGIN`
+ * is always enforced here as defense-in-depth even if a caller bypasses `redirectSettings()`.
+ * REDIR-10: on a same-origin hop, `Cookie`, `Proxy-Authorization`, and custom headers survive.
+ * REDIR-11(a): the marker is cleared before it is conditionally set, so a forged or stale inbound
+ * copy can never survive a hop that should not carry it, and is never reported as dropped.
  */
-function nextHopHeaders(headers: Headers, crossOrigin: boolean): Headers {
-  let builder = headers.newBuilder().set('Authorization', null);
-  if (crossOrigin) {
-    builder = builder.set('Cookie', null).set('Proxy-Authorization', null);
+function nextHopHeaders(
+  headers: Headers,
+  crossOrigin: boolean,
+  crossOriginHeaders: readonly string[] | undefined,
+): NextHopHeaders {
+  if (!crossOrigin) {
+    const cleared = clearCrossOriginMarker(
+      headers.newBuilder().set('Authorization', null).build(),
+    );
+    return {headers: cleared, droppedHeaders: EMPTY_DROPPED_HEADERS};
   }
-  const cleared = clearCrossOriginMarker(builder.build());
-  return crossOrigin ? withCrossOriginMarker(cleared) : cleared;
+
+  const extraAllowed = buildExtraAllowed(crossOriginHeaders);
+  const dropped: string[] = [];
+  let builder = headers.newBuilder();
+  for (const name of headers.names()) {
+    const lower = name.toLowerCase();
+    if (lower === CROSS_ORIGIN_MARKER_HEADER) {
+      builder = builder.set(name, null);
+      continue;
+    }
+    if (!isAllowedCrossOrigin(lower, extraAllowed)) {
+      builder = builder.set(name, null);
+      dropped.push(lower);
+    }
+  }
+  const marked = withCrossOriginMarker(builder.build());
+  return {
+    headers: marked,
+    droppedHeaders:
+      dropped.length === 0 ? EMPTY_DROPPED_HEADERS : Object.freeze(dropped),
+  };
 }
 
 interface FollowPlan {
   readonly target: URL;
   readonly status: number;
   readonly crossOrigin: boolean;
+  readonly crossOriginHeaders: readonly string[] | undefined;
+}
+
+interface FollowBuild {
+  readonly nextRequest: Request;
+  readonly droppedHeaders: readonly string[];
 }
 
 /** REDIR-3/REDIR-4 preserve method and body; REDIR-5 forces GET and drops the body. */
-function buildFollowRequest(current: Request, plan: FollowPlan): Request {
-  const {target, status, crossOrigin} = plan;
+function buildFollowRequest(current: Request, plan: FollowPlan): FollowBuild {
+  const {target, status, crossOrigin, crossOriginHeaders} = plan;
   const is303 = status === 303;
   const method: Method = is303 ? 'GET' : current.method;
-  let headers = nextHopHeaders(current.headers, crossOrigin);
-  if (is303) headers = stripContentHeaders(headers);
+  const next = nextHopHeaders(current.headers, crossOrigin, crossOriginHeaders);
+  const headers = is303 ? stripContentHeaders(next.headers) : next.headers;
   const builder = current
     .newBuilder()
     .url(target)
     .method(method)
     .headers(headers);
-  return is303 ? builder.body(undefined).build() : builder.build();
+  return {
+    nextRequest: is303 ? builder.body(undefined).build() : builder.build(),
+    droppedHeaders: next.droppedHeaders,
+  };
 }
 
 /**
@@ -272,13 +349,16 @@ export function decide(
   }
 
   const crossOrigin = isCrossOrigin(seedOrigin, target);
+  const {nextRequest, droppedHeaders} = buildFollowRequest(currentRequest, {
+    target,
+    status,
+    crossOrigin,
+    crossOriginHeaders: settings.crossOriginHeaders,
+  });
   return {
     kind: 'follow',
-    nextRequest: buildFollowRequest(currentRequest, {
-      target,
-      status,
-      crossOrigin,
-    }),
+    nextRequest,
     crossOrigin,
+    droppedHeaders,
   };
 }

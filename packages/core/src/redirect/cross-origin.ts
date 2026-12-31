@@ -117,3 +117,49 @@ export function clearCrossOriginMarker(headers: Headers): Headers {
 export function hasCrossOriginMarker(headers: Headers): boolean {
   return headers.has(CROSS_ORIGIN_MARKER_HEADER);
 }
+
+/**
+ * Known-safe request header names (lower-case exact matches) permitted to cross origin boundaries
+ * on redirect re-issues (REDIR-9 deviation, #186). Every other header is stripped on a cross-origin
+ * hop unless explicitly opted in via `RedirectSettings.crossOriginHeaders`, preventing custom
+ * credential headers (`X-Api-Key`, `Api-Key`, `X-Auth-Token`, etc.) from leaking to foreign hosts.
+ *
+ * `Content-*` headers remain on this list for method-preserving 307/308 redirects that resend a
+ * body; 303 GET rebuilds still strip every `Content-*` header afterwards (REDIR-5).
+ *
+ * @internal
+ */
+export const SAFE_CROSS_ORIGIN_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'content-encoding',
+  'content-language',
+  'content-length',
+  'content-type',
+  'if-match',
+  'if-modified-since',
+  'if-none-match',
+  'if-range',
+  'if-unmodified-since',
+  'pragma',
+  'range',
+  'traceparent',
+  'tracestate',
+  'user-agent',
+  'x-request-id',
+]);
+
+/**
+ * Lower-case header names that MUST NEVER be forwarded across origins, even if a caller attempts
+ * to list them in `RedirectSettings.crossOriginHeaders` (REDIR-7, REDIR-9, REDIR-11a).
+ *
+ * @internal
+ */
+export const NEVER_FORWARD_CROSS_ORIGIN: ReadonlySet<string> = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  CROSS_ORIGIN_MARKER_HEADER,
+]);

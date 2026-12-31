@@ -1031,6 +1031,7 @@ export interface RedirectSettings {
     readonly allow303: boolean;
     readonly allowedMethods: ReadonlySet<Method>;
     readonly allowSchemeDowngrade: boolean;
+    readonly crossOriginHeaders?: readonly string[] | undefined;
     readonly locationHeader: string;
     readonly maxHops: number;
     readonly predicate?: RedirectPredicate | undefined;

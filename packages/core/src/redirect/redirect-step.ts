@@ -114,12 +114,16 @@ function emitRejected(request: Request, error?: unknown): void {
 }
 
 function emitFollowEvents(
-  context: {readonly request: Request; readonly nextRequest: Request},
+  context: {
+    readonly request: Request;
+    readonly nextRequest: Request;
+    readonly droppedHeaders: readonly string[];
+  },
   response: Response,
   hop: number,
 ): void {
   try {
-    const {request, nextRequest} = context;
+    const {request, nextRequest, droppedHeaders} = context;
     if (
       request.url.protocol === 'https:' &&
       nextRequest.url.protocol === 'http:'
@@ -129,6 +133,16 @@ function emitFollowEvents(
         .event('http.redirect.downgradePermitted')
         .field('from_url', redactUrl(request.url))
         .field('to_url', redactUrl(nextRequest.url))
+        .emit();
+    }
+
+    if (droppedHeaders.length > 0) {
+      getGlobalLogger()
+        .atLevel('info')
+        .event('http.redirect.headersDropped')
+        .field('hop', hop)
+        .field('url.full', redactUrl(nextRequest.url))
+        .field('headers.dropped', droppedHeaders)
         .emit();
     }
 
@@ -244,7 +258,11 @@ export function redirectStep(
         if (signal?.aborted === true) return response;
 
         emitFollowEvents(
-          {request, nextRequest: decision.nextRequest},
+          {
+            request,
+            nextRequest: decision.nextRequest,
+            droppedHeaders: decision.droppedHeaders,
+          },
           response,
           redirectsFollowed + 1,
         );
