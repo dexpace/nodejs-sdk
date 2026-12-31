@@ -77,16 +77,18 @@ export interface StepContext {
 export type Step = (request: Request, ctx: StepContext) => Promise<Response>;
 
 /**
- * A registered step: its function plus the identity (`type`) PIPE-6's reference-identity pillar check and
- * PIPE-18/19's anchor-type matching both key off, and the `stage` it occupies.
+ * A registered step: its function, the identity (`type`) PIPE-18/19/20's anchor matching and removal key
+ * off, and the `stage` it occupies. Pillar idempotency (PIPE-6) compares the `StepDescriptor` object
+ * itself by reference identity, not its `type` symbol.
  *
  * @public
  */
 export interface StepDescriptor {
   /**
-   * This step's identity. PIPE-6's pillar-occupancy check and PIPE-18/PIPE-19's anchor matching both
-   * compare it by REFERENCE, so a factory must mint one module-level symbol and reuse it across every
-   * descriptor it produces — never a fresh `Symbol()` per call.
+   * This step's type identity. PIPE-18/PIPE-19/PIPE-20's anchor matching and removal compare it by
+   * REFERENCE, so a factory must mint one module-level symbol and reuse it across every descriptor it
+   * produces — never a fresh `Symbol()` per call. Pillar idempotency (PIPE-6) compares the descriptor
+   * object itself, so two distinct descriptors sharing a `type` still collide under PIPE-5.
    */
   readonly type: symbol;
   /** The stage this step occupies. A pillar stage admits at most one step (PIPE-4/PIPE-5). */

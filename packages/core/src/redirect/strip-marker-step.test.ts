@@ -17,6 +17,7 @@ import {Response} from '../http/response.js';
 import {Status} from '../http/status.js';
 import {PipelineBuilder} from '../pipeline/builder.js';
 import {Cursor} from '../pipeline/cursor.js';
+import {PillarCollisionError} from '../pipeline/errors.js';
 import {FakeTransport} from '../testing/fake-transport.js';
 import {
   CROSS_ORIGIN_MARKER_HEADER,
@@ -106,17 +107,23 @@ describe('withRedirect', () => {
     expect(types).toContain(STRIP_MARKER_STEP_TYPE);
   });
 
-  test('is idempotent -- a second call does not seat a second guard', () => {
-    // `PipelineBuilder.append` dedupes by `type` only for PILLAR stages (PIPE-6). POST_AUTH is not
-    // one, so without withRedirect()'s own `remove` the pillar half would be idempotent while the
-    // guard half silently duplicated.
-    const builder = new PipelineBuilder(new FakeTransport([aResponse()]));
-    const runtime = withRedirect(withRedirect(builder)).build();
+  test('relocates an already-installed guard to the tail of POST_AUTH without duplicating it', () => {
+    const customPostAuth = Symbol('custom-post-auth');
+    const builder = new PipelineBuilder(new FakeTransport([aResponse()]))
+      .append(stripCrossOriginMarkerStep())
+      .append({
+        type: customPostAuth,
+        stage: 'POST_AUTH',
+        fn: (_request, ctx) => ctx.next(),
+      });
+    const runtime = withRedirect(builder).build();
     const types = runtime.steps.map(step => step.type);
     expect(types.filter(type => type === STRIP_MARKER_STEP_TYPE)).toHaveLength(
       1,
     );
-    expect(types.filter(type => type === REDIRECT_STEP_TYPE)).toHaveLength(1);
+    expect(types.indexOf(customPostAuth)).toBeLessThan(
+      types.indexOf(STRIP_MARKER_STEP_TYPE),
+    );
   });
 
   test('the guard sits after the pillar step in flattened order', () => {
@@ -156,5 +163,21 @@ describe('withRedirect', () => {
     expect(
       transport.calls[1]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
     ).toBe(false);
+  });
+});
+
+describe('withRedirect pillar collision (PIPE-5)', () => {
+  test('throws PillarCollisionError when REDIRECT is already occupied without stripping the existing guard', () => {
+    const builder = withRedirect(
+      new PipelineBuilder(new FakeTransport([aResponse()])),
+    );
+
+    expect(() => withRedirect(builder)).toThrow(PillarCollisionError);
+
+    const types = builder.build().steps.map(step => step.type);
+    expect(types.filter(type => type === REDIRECT_STEP_TYPE)).toHaveLength(1);
+    expect(types.filter(type => type === STRIP_MARKER_STEP_TYPE)).toHaveLength(
+      1,
+    );
   });
 });

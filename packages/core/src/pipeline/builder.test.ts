@@ -1,27 +1,38 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/pipeline/builder.test.ts
-// Exercises: PIPE-4/5/6 (a pillar admits at most one step; a distinct collision throws; the same type is
-// idempotent), PIPE-7 (non-pillar stages preserve insertion order through append/prepend), PIPE-8 (SEND
-// rejects any insertion), PIPE-18/19 (insertAfter/insertBefore/replace act relative to the first anchor
-// instance; cross-stage is rejected), PIPE-20 (remove deletes every instance, no-op when absent), PIPE-21
+// Exercises: PIPE-4/5/6 (a pillar admits at most one step; a distinct collision throws even when both
+// descriptors share a `type` symbol; only the exact same descriptor object reference is idempotent),
+// PIPE-7 (non-pillar stages preserve insertion order through append/prepend), PIPE-8 (SEND rejects any
+// insertion), PIPE-18/19 (insertAfter/insertBefore/replace act relative to the first anchor instance;
+// cross-stage is rejected), PIPE-20 (remove deletes every instance, no-op when absent), PIPE-21
 // (a missing anchor fails), PIPE-22 (an edit sequence flattens the same as constructing the final set from
-// scratch), PIPE-23 (a colliding reload leaves prior content untouched, and a same-type pillar repeat inside
-// one batch seats only one step), PIPE-25 (flatten order), PIPE-38 (appendAll preserves batch order;
-// prependAll reverses it), PIPE-1/PIPE-2 (a built pipeline, driven: entry in STAGE_ORDER, exit reversed),
-// PIPE-35 (seedFrom's explicit, non-defaulted flatten-vs-nest modes), OBS-29 + CTX-16 (the public
-// instrumentation options bag: the supplied bundle opens the operation span, the operation name reaches
-// the request context, and flatten seeding carries both)
+// scratch), PIPE-23 (a colliding or invalid reload leaves prior content untouched, and repeating the exact
+// same pillar descriptor object inside one batch seats only one step), PIPE-25 (flatten order), PIPE-38
+// (appendAll preserves batch order; prependAll reverses it), PIPE-1/PIPE-2 (a built pipeline, driven: entry
+// in STAGE_ORDER, exit reversed), PIPE-35 (seedFrom's explicit, non-defaulted flatten-vs-nest modes),
+// OBS-29 + CTX-16 (the public instrumentation options bag: the supplied bundle opens the operation span, the
+// operation name reaches the request context, and flatten seeding carries both)
 import {describe, expect, test} from 'bun:test';
 import fc from 'fast-check';
+import {AUTH_STEP_TYPE, authStep} from '../auth/auth-step.js';
+import {ApiKeyCredential} from '../auth/credential.js';
+import {createAuthDescriptor} from '../auth/descriptor.js';
+import {standardResilience} from '../auth/preset.js';
+import {createAuthRequirement} from '../auth/requirement.js';
 import {Protocol} from '../http/protocol.js';
 import {Request} from '../http/request.js';
 import {Response} from '../http/response.js';
 import {Status} from '../http/status.js';
+import {InvariantViolation} from '../invariant.js';
+import {LOGGING_STEP_TYPE, loggingStep} from '../observability/logging-step.js';
 import {
   createInstrumentationBundle,
   type Span,
   type Tracer,
 } from '../observability/tracing.js';
+import {idempotencyKeyStep} from '../recovery/idempotency-key.js';
+import {REDIRECT_STEP_TYPE, redirectStep} from '../redirect/redirect-step.js';
+import {RETRY_STEP_TYPE, retryStep} from '../retry/retry-step.js';
 import type {Transport} from '../seams/transport.js';
 import {PipelineBuilder} from './builder.js';
 import {
@@ -108,13 +119,59 @@ describe('PipelineBuilder pillar rules (PIPE-4, PIPE-5, PIPE-6)', () => {
     }
   });
 
-  test('re-installing the identical descriptor type onto its own pillar is an idempotent no-op', () => {
+  test('re-installing the exact same descriptor object onto its own pillar is an idempotent no-op', () => {
     const builder = aBuilder();
     const a = descriptor('a', 'RETRY');
 
-    builder.append(a).append(a);
+    builder
+      .append(a)
+      .append(a)
+      .prepend(a)
+      .insertAfter(a.type, a)
+      .insertBefore(a.type, a);
 
-    expect(builder.build().steps).toHaveLength(1);
+    const steps = builder.build().steps;
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toBe(a);
+  });
+});
+
+describe('PipelineBuilder pillar reference identity (PIPE-5, PIPE-6)', () => {
+  test('installing a second distinct descriptor with the same type symbol onto an occupied pillar throws PillarCollisionError', () => {
+    const sharedType = Symbol('shared-retry');
+    const first: StepDescriptor = {
+      type: sharedType,
+      stage: 'RETRY',
+      fn: noopStep,
+    };
+    const second: StepDescriptor = {
+      type: sharedType,
+      stage: 'RETRY',
+      fn: noopStep,
+    };
+    const builder = aBuilder().append(first);
+
+    for (const op of [
+      () => builder.append(second),
+      () => builder.prepend(second),
+      () => builder.insertAfter(sharedType, second),
+      () => builder.insertBefore(sharedType, second),
+    ]) {
+      try {
+        op();
+        throw new Error(
+          'unreachable -- distinct descriptor on occupied pillar must throw',
+        );
+      } catch (error) {
+        expect(error).toBeInstanceOf(PillarCollisionError);
+        const collision = error as PillarCollisionError;
+        expect(collision.stage).toBe('RETRY');
+        expect(collision.existingType).toBe(sharedType);
+        expect(collision.incomingType).toBe(sharedType);
+      }
+    }
+
+    expect(builder.build().steps[0]).toBe(first);
   });
 });
 
@@ -272,15 +329,16 @@ describe('PipelineBuilder reload (PIPE-23)', () => {
     expect(labelsOf(builder.build())).toEqual(['original']);
   });
 
-  test('a batch repeating the SAME pillar type installs it once, not twice (PIPE-4, PIPE-6)', () => {
+  test('a batch repeating the exact same descriptor object installs it once, not twice (PIPE-4, PIPE-6)', () => {
     const retry = descriptor('retry', 'RETRY');
     const builder = aBuilder();
 
     builder.reload([retry, retry]);
 
-    // PIPE-4: a pillar admits at most one step. The incremental `append` path already treats a same-type
-    // re-install as an idempotent no-op (PIPE-6); a bulk reload must not be the back door that seats two.
-    expect(labelsOf(builder.build())).toEqual(['retry']);
+    // PIPE-4/PIPE-6: re-installing the exact same descriptor object reference is an idempotent no-op.
+    const steps = builder.build().steps;
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toBe(retry);
   });
 });
 
@@ -645,5 +703,200 @@ describe('PipelineBuilder instrumentation options (OBS-29, CTX-16)', () => {
 
     expect(names).toEqual(['http.client.operation']);
     expect(seen.operationName).toBe('GetUser');
+  });
+});
+
+function apiKeyAuthStep(key: string): StepDescriptor {
+  return authStep({
+    credentials: {apiKey: {credential: new ApiKeyCredential(key)}},
+    tiers: {client: createAuthDescriptor([createAuthRequirement('API_KEY')])},
+  });
+}
+
+describe('PipelineBuilder pillar collisions across shipped factories (PIPE-5, PIPE-6, #128)', () => {
+  test('seedFrom(standardResilience, flatten).append(authStep) throws PillarCollisionError instead of dropping auth', () => {
+    const transport = new RecordingTransport();
+    const builder = PipelineBuilder.seedFrom(
+      standardResilience(transport),
+      'flatten',
+    );
+
+    try {
+      builder.append(apiKeyAuthStep('secret-key'));
+      throw new Error('unreachable -- second authStep must throw');
+    } catch (error) {
+      expect(error).toBeInstanceOf(PillarCollisionError);
+      const collision = error as PillarCollisionError;
+      expect(collision.stage).toBe('AUTH');
+      expect(collision.existingType).toBe(AUTH_STEP_TYPE);
+      expect(collision.incomingType).toBe(AUTH_STEP_TYPE);
+    }
+  });
+
+  test('replace() swaps standardResilience’s default NO_AUTH step for a configured authStep', async () => {
+    const transport = new RecordingTransport();
+    const runtime = PipelineBuilder.seedFrom(
+      standardResilience(transport),
+      'flatten',
+    )
+      .replace(AUTH_STEP_TYPE, apiKeyAuthStep('secret-key'))
+      .build();
+
+    await runtime.send(aRequest('https://example.com'));
+
+    expect(transport.calls[0]?.headers.get('Authorization')).toBe('secret-key');
+  });
+
+  test('two distinct instances from any pillar factory collide, while the same reference is idempotent', () => {
+    const factories: readonly [Stage, symbol, () => StepDescriptor][] = [
+      ['AUTH', AUTH_STEP_TYPE, () => apiKeyAuthStep('k')],
+      ['RETRY', RETRY_STEP_TYPE, () => retryStep()],
+      ['REDIRECT', REDIRECT_STEP_TYPE, () => redirectStep()],
+      ['LOGGING', LOGGING_STEP_TYPE, () => loggingStep()],
+    ];
+
+    for (const [stage, symbol, make] of factories) {
+      const first = make();
+      const builder = aBuilder().append(first).append(first);
+      expect(builder.build().steps).toHaveLength(1);
+      expect(builder.build().steps[0]).toBe(first);
+
+      try {
+        builder.append(make());
+        throw new Error(`unreachable -- second ${stage} step must throw`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(PillarCollisionError);
+        const collision = error as PillarCollisionError;
+        expect(collision.stage).toBe(stage);
+        expect(collision.existingType).toBe(symbol);
+        expect(collision.incomingType).toBe(symbol);
+      }
+    }
+  });
+});
+
+describe('PipelineBuilder reload reference identity and validation atomicity (PIPE-5, PIPE-23, #128)', () => {
+  test('a batch with two distinct descriptors sharing a pillar type throws and leaves prior content untouched', () => {
+    const builder = aBuilder().append(descriptor('original', 'PRE_LOGGING'));
+
+    expect(() => builder.reload([retryStep(), retryStep()])).toThrow(
+      PillarCollisionError,
+    );
+    expect(labelsOf(builder.build())).toEqual(['original']);
+  });
+
+  test('a batch with a non-step value or misspelt stage throws and leaves prior content untouched', () => {
+    const builder = aBuilder().append(descriptor('original', 'PRE_LOGGING'));
+    const badStage = {
+      type: Symbol('bad'),
+      stage: 'PRE_AUTH_TYPO' as Stage,
+      fn: noopStep,
+    };
+
+    expect(() =>
+      builder.reload([descriptor('ok', 'PRE_AUTH'), badStage]),
+    ).toThrow(InvariantViolation);
+    expect(() =>
+      builder.reload([
+        descriptor('ok', 'PRE_AUTH'),
+        idempotencyKeyStep({
+          generate: () => 'k',
+        }) as unknown as StepDescriptor,
+      ]),
+    ).toThrow(InvariantViolation);
+    expect(labelsOf(builder.build())).toEqual(['original']);
+  });
+});
+
+describe('PipelineBuilder descriptor validation (#128)', () => {
+  test('rejects non-step values in append() instead of silently accepting them', () => {
+    const invalidValues: readonly unknown[] = [
+      idempotencyKeyStep({generate: () => 'k'}),
+      null,
+      undefined,
+      {},
+      () => undefined,
+      42,
+      'PRE_AUTH',
+      [],
+    ];
+
+    for (const value of invalidValues) {
+      expect(() => aBuilder().append(value as StepDescriptor)).toThrow(
+        InvariantViolation,
+      );
+    }
+  });
+
+  test('rejects descriptors with missing or malformed type, stage, or fn', () => {
+    const nullProtoStage: unknown = Object.create(null);
+    const invalidDescriptors: readonly unknown[] = [
+      {type: 'not-a-symbol', stage: 'PRE_AUTH', fn: noopStep},
+      {stage: 'PRE_AUTH', fn: noopStep},
+      {type: Symbol('x'), fn: noopStep},
+      {type: Symbol('x'), stage: 'PRE_AUTH_TYPO', fn: noopStep},
+      {type: Symbol('x'), stage: '__proto__', fn: noopStep},
+      {type: Symbol('x'), stage: nullProtoStage, fn: noopStep},
+      {type: Symbol('x'), stage: 'PRE_AUTH'},
+      {type: Symbol('x'), stage: 'PRE_AUTH', fn: 'not-a-fn'},
+      {type: Symbol('x'), stage: 'SEND'},
+    ];
+
+    for (const value of invalidDescriptors) {
+      expect(() => aBuilder().append(value as StepDescriptor)).toThrow(
+        InvariantViolation,
+      );
+    }
+  });
+
+  test('names the misspelt stage in the error message', () => {
+    const bad = {
+      type: Symbol('x'),
+      stage: 'PRE_AUTH_TYPO' as Stage,
+      fn: noopStep,
+    };
+
+    expect(() => aBuilder().append(bad)).toThrow(/PRE_AUTH_TYPO/);
+  });
+});
+
+describe('PipelineBuilder sibling registration and seedFrom validation (#128)', () => {
+  test('rejects invalid descriptors and misspelt stages across every registration method', () => {
+    const anchor = descriptor('anchor', 'PRE_AUTH');
+    const badStage = {
+      type: Symbol('x'),
+      stage: 'PRE_AUTH_TYPO' as Stage,
+      fn: noopStep,
+    };
+    const nonStep = idempotencyKeyStep({
+      generate: () => 'k',
+    }) as unknown as StepDescriptor;
+
+    for (const bad of [badStage, nonStep]) {
+      expect(() => aBuilder().prepend(bad)).toThrow(InvariantViolation);
+      expect(() => aBuilder().appendAll([bad])).toThrow(InvariantViolation);
+      expect(() => aBuilder().prependAll([bad])).toThrow(InvariantViolation);
+      expect(() =>
+        aBuilder().append(anchor).insertAfter(anchor.type, bad),
+      ).toThrow(InvariantViolation);
+      expect(() =>
+        aBuilder().append(anchor).insertBefore(anchor.type, bad),
+      ).toThrow(InvariantViolation);
+      expect(() => aBuilder().append(anchor).replace(anchor.type, bad)).toThrow(
+        InvariantViolation,
+      );
+      expect(() => aBuilder().reload([bad])).toThrow(InvariantViolation);
+    }
+  });
+
+  test('seedFrom rejects missing or misspelt mode instead of silently defaulting to nest (PIPE-35)', () => {
+    const seeded = aBuilder().build();
+
+    expect(() =>
+      PipelineBuilder.seedFrom(seeded, 'flat' as unknown as 'flatten'),
+    ).toThrow(InvariantViolation);
+    expect(() =>
+      PipelineBuilder.seedFrom(seeded, undefined as unknown as 'nest'),
+    ).toThrow(InvariantViolation);
   });
 });
