@@ -473,3 +473,50 @@ test('two concurrent decodes of one response: the loser reports contention, not 
   expect(rejected[0]?.reason).not.toBeInstanceOf(DeserializationError);
   expect(closes()).toBe(2);
 });
+
+test('500 with an endless body past 1 MiB rejects promptly with HttpStatusError and cancels the stream (#118)', async () => {
+  const {Protocol} = await import('../http/protocol.js');
+  const {Request} = await import('../http/request.js');
+  const {Response} = await import('../http/response.js');
+  const chunkSize = 64 * 1024;
+  let chunksPulled = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      chunksPulled += 1;
+      if (chunksPulled <= 16) {
+        controller.enqueue(new Uint8Array(chunkSize).fill(67));
+      }
+      // Stalls forever past 1 MiB.
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const response = Response.newBuilder()
+    .request(Request.newBuilder().url('https://example.com').build())
+    .protocol(Protocol.HTTP_1_1)
+    .status(Status.of(500))
+    .body(body)
+    .build();
+
+  const settled = await Promise.race([
+    rejection(decodeSuccessResponse(response, jsonish, dtoTarget)).then(
+      error => ({kind: 'done' as const, error}),
+    ),
+    new Promise<{kind: 'timeout'}>(resolve => {
+      setTimeout(() => {
+        resolve({kind: 'timeout'});
+      }, 500).unref();
+    }),
+  ]);
+
+  expect(settled.kind).toBe('done');
+  if (settled.kind !== 'done') return;
+  expect(settled.error).toBeInstanceOf(HttpStatusError);
+  expect((settled.error as HttpStatusError).status).toBe(500);
+  expect((settled.error as HttpStatusError).body()?.contentLength).toBe(
+    1024 * 1024,
+  );
+  expect(cancelled).toBe(true);
+});

@@ -139,11 +139,12 @@ export async function toHttpError(
   let readFailure: {readonly error: unknown} | undefined;
   try {
     reader = response.body.getReader();
-    for (;;) {
+    // HTTP-52/BODY-30/RECOV-16: stop reading once 1 MiB is buffered; releaseQuietly() below
+    // cancels the remaining stream so a huge or endless error body cannot hang the call.
+    while (total < ERROR_BODY_CAP_BYTES) {
       // Serial by necessity: each read depends on the previous one advancing the cursor.
       const {done, value} = await reader.read();
       if (done) break;
-      if (total >= ERROR_BODY_CAP_BYTES) continue; // keep draining to release the connection; drop the bytes
       const room = ERROR_BODY_CAP_BYTES - total;
       const piece = value.length > room ? value.subarray(0, room) : value;
       chunks.push(piece);
