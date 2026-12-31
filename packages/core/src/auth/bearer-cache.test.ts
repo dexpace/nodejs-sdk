@@ -14,14 +14,26 @@
 // is observable), AUTH-11 (a provider error propagates through the async channel and is never
 // cached), AUTH-38 (a provider that fails SYNCHRONOUSLY still reaches the async channel, so a
 // background refresh stays non-fatal and refreshPostEviction never throws synchronously), AUTH-34's
-// cancellation shape (the shared fetch carries no caller signal; each caller races its own, and a
-// long-lived signal reused across many fetches does not accumulate abort listeners).
+// cancellation and liveness shape (each fetch owns an AbortController whose signal is passed to the
+// provider, aborts when the last waiting caller leaves or when the default 30 s fetch timeout
+// elapses, keeps running while any other coalesced caller waits, and leaves no abort listeners on
+// reused caller signals), and Issue #132 (AsyncLocalStorage re-entry guard rejects sync and async
+// re-entry into the same cache with AuthResolutionError while allowing distinct caches, and a hung
+// fetch times out or clears on last-waiter abort without blocking later calls).
 //
 // Every `nowMs` below is injected, and the cache validates fetched tokens against that SAME injected
 // clock -- so `expiresAt` values are small synthetic epochs, not wall-clock instants. A cache that
 // reached for `Date.now()` internally would reject every one of these tokens.
 import {describe, expect, test} from 'bun:test';
-import {BearerTokenCache, type BearerFetch} from './bearer-cache.js';
+import type {Clock} from '../config/clock.js';
+import {InvariantViolation} from '../invariant.js';
+import {TransportFailureError} from '../io/errors.js';
+import {CancellationError, isTimeoutSignal} from '../seams/transport.js';
+import {
+  BearerTokenCache,
+  DEFAULT_BEARER_FETCH_TIMEOUT_MS,
+  type BearerFetch,
+} from './bearer-cache.js';
 import {
   createBearerToken,
   type BearerToken,
@@ -250,10 +262,10 @@ describe('BearerTokenCache: single-flight and cancellation (AUTH-11/AUTH-34)', (
 });
 
 describe('BearerTokenCache: cancellation is per-caller, not per-fetch (AUTH-34)', () => {
-  // A coalesced fetch is owned by no single call, so it carries no caller signal. That is structural
-  // rather than asserted: `TokenProvider` is `() => Promise<BearerToken>` and has no parameter to
-  // populate. What IS asserted below is the behaviour that replaces it -- each caller races its own
-  // wait against its own signal.
+  // A coalesced fetch is owned by the cache rather than by any single call, so it receives its own
+  // fetch-scoped `AbortSignal` rather than any individual caller's signal. Each caller races its
+  // own wait against its own signal, and the fetch-scoped signal aborts only when the last waiting
+  // caller leaves or the fetch timeout elapses.
   test("an aborting caller stops waiting without cancelling a coalesced caller's fetch", async () => {
     let resolveProvider:
       ((token: ReturnType<typeof createBearerToken>) => void) | undefined;
@@ -682,5 +694,603 @@ describe('BearerTokenCache: evict (AUTH-36)', () => {
 
   test('is a no-op returning undefined when nothing is cached', () => {
     expect(new BearerTokenCache().evict('Bearer anything')).toBeUndefined();
+  });
+});
+
+interface ControlledSleep {
+  readonly sleep: Clock['sleep'];
+  readonly requestedDurations: number[];
+  readonly signals: (AbortSignal | undefined)[];
+  readonly fire: (index?: number) => void;
+}
+
+/**
+ * Deterministic `Clock.sleep` double that records every requested timeout and only resolves when
+ * the test explicitly calls `fire()`. Honors `signal` cancellation like `defaultClock.sleep`.
+ */
+function controlledSleep(): ControlledSleep {
+  const requestedDurations: number[] = [];
+  const signals: (AbortSignal | undefined)[] = [];
+  const resolvers: (() => void)[] = [];
+  const sleep: Clock['sleep'] = (durationMs, signal) => {
+    requestedDurations.push(durationMs);
+    signals.push(signal);
+    return new Promise<void>((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(new CancellationError('cancelled', {cause: signal.reason}));
+        return;
+      }
+      const onAbort = (): void => {
+        reject(new CancellationError('cancelled', {cause: signal?.reason}));
+      };
+      signal?.addEventListener('abort', onAbort, {once: true});
+      resolvers.push(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+  };
+  return {
+    sleep,
+    requestedDurations,
+    signals,
+    fire: (index = resolvers.length - 1): void => {
+      resolvers[index]?.();
+    },
+  };
+}
+
+describe('BearerTokenCache: sync and async re-entry detection (AUTH-34/AUTH-35, #132)', () => {
+  test('sync re-entry into the same cache rejects immediately with AuthResolutionError and leaves the slot clean', async () => {
+    const cache = new BearerTokenCache();
+    let shouldReenter = true;
+    const provider: TokenProvider = () => {
+      if (shouldReenter) {
+        return cache
+          .stamp(fetchWith(provider, 0, 0))
+          .then(() => createBearerToken('never', 10_000));
+      }
+      return Promise.resolve(createBearerToken('recovered', 10_000));
+    };
+
+    const error = await rejectionOf(cache.stamp(fetchWith(provider, 0, 0)));
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+    expect((error as Error).message).toContain('cycle');
+    expect((error as Error).message).toContain('NO_AUTH');
+
+    shouldReenter = false;
+    const next = await cache.stamp(fetchWith(provider, 0, 0));
+    expect(next.token).toBe('recovered');
+  });
+
+  test('async re-entry after an await rejects immediately instead of deadlocking on its own in-flight slot', async () => {
+    const cache = new BearerTokenCache();
+    let shouldReenter = true;
+    const provider: TokenProvider = async () => {
+      if (shouldReenter) {
+        await Promise.resolve();
+        await drainMacrotask();
+        await cache.stamp(fetchWith(provider, 0, 0));
+        return createBearerToken('never', 10_000);
+      }
+      return createBearerToken('recovered', 10_000);
+    };
+
+    const error = await rejectionOf(cache.stamp(fetchWith(provider, 0, 0)));
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+    expect((error as Error).message).toContain('NO_AUTH');
+
+    shouldReenter = false;
+    const next = await cache.stamp(fetchWith(provider, 0, 0));
+    expect(next.token).toBe('recovered');
+  });
+});
+
+describe('BearerTokenCache: background and post-eviction re-entry (AUTH-34/AUTH-35, #132)', () => {
+  test('re-entry during a background refresh rejects instead of stamping the expiring cached token', async () => {
+    const cache = new BearerTokenCache();
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 1000)).provider,
+        500,
+        0,
+      ),
+    );
+
+    let innerError: unknown;
+    const reentrantBg: TokenProvider = async () => {
+      await Promise.resolve();
+      try {
+        await cache.stamp(fetchWith(reentrantBg, 500, 900));
+      } catch (error) {
+        innerError = error;
+        throw error;
+      }
+      return createBearerToken('never', 10_000);
+    };
+
+    // Expiring-but-valid returns t1 immediately and starts the background refresh.
+    const stamped = await cache.stamp(fetchWith(reentrantBg, 500, 900));
+    expect(stamped.token).toBe('t1');
+    await drainMacrotask();
+
+    expect(innerError).toBeInstanceOf(AuthResolutionError);
+
+    // Slot was freed when the background refresh failed, so a healthy refresh after expiry succeeds.
+    const recovered = await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t2', 10_000)).provider,
+        500,
+        2000,
+      ),
+    );
+    expect(recovered.token).toBe('t2');
+  });
+
+  test('re-entry during refreshPostEviction rejects immediately and frees the slot', async () => {
+    const cache = new BearerTokenCache();
+    const reentrant: TokenProvider = async () => {
+      await Promise.resolve();
+      await cache.refreshPostEviction(fetchWith(reentrant, 0, 0));
+      return createBearerToken('never', 10_000);
+    };
+
+    const error = await rejectionOf(
+      cache.refreshPostEviction(fetchWith(reentrant, 0, 0)),
+    );
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+
+    const next = await cache.refreshPostEviction(
+      fetchWith(
+        providerReturning(createBearerToken('fresh', 10_000)).provider,
+        0,
+        0,
+      ),
+    );
+    expect(next.token).toBe('fresh');
+  });
+});
+
+describe('BearerTokenCache: distinct caches and guard isolation (#132)', () => {
+  test('a provider calling a DIFFERENT BearerTokenCache instance succeeds, while a mutual A->B->A cycle fails', async () => {
+    const cacheA = new BearerTokenCache();
+    const cacheB = new BearerTokenCache();
+
+    // A -> B (acyclic): allowed.
+    const tokenFromB = await cacheA.stamp(
+      fetchWith(
+        async () => {
+          const b = await cacheB.stamp(
+            fetchWith(
+              providerReturning(createBearerToken('tok-b', 10_000)).provider,
+              0,
+              0,
+            ),
+          );
+          return createBearerToken(`derived-${b.token}`, 10_000);
+        },
+        0,
+        0,
+      ),
+    );
+    expect(tokenFromB.token).toBe('derived-tok-b');
+
+    // A -> B -> A (mutual cycle): caught immediately.
+    const cycleA = new BearerTokenCache();
+    const cycleB = new BearerTokenCache();
+    const providerA: TokenProvider = async () => {
+      await Promise.resolve();
+      return cycleB.stamp(fetchWith(providerB, 0, 0));
+    };
+    const providerB: TokenProvider = async () => {
+      await Promise.resolve();
+      return cycleA.stamp(fetchWith(providerA, 0, 0));
+    };
+
+    const error = await rejectionOf(cycleA.stamp(fetchWith(providerA, 0, 0)));
+    expect(error).toBeInstanceOf(AuthResolutionError);
+  });
+
+  test('the re-entry guard does not leak past stamp() completion into subsequent sequential calls', async () => {
+    const cache = new BearerTokenCache();
+    const first = await cache.stamp(
+      fetchWith(
+        async () => {
+          await Promise.resolve();
+          return createBearerToken('t1', 10_000);
+        },
+        0,
+        0,
+      ),
+    );
+    expect(first.token).toBe('t1');
+
+    cache.evict('Bearer t1');
+    const second = await cache.stamp(
+      fetchWith(
+        async () => {
+          await Promise.resolve();
+          return createBearerToken('t2', 10_000);
+        },
+        0,
+        0,
+      ),
+    );
+    expect(second.token).toBe('t2');
+  });
+});
+
+describe('BearerTokenCache: fetch-scoped AbortController (AUTH-34, #132)', () => {
+  test('passes a fetch-scoped AbortSignal to TokenProvider that stays live while any waiter remains', async () => {
+    const cache = new BearerTokenCache();
+    let providerSignal: AbortSignal | undefined;
+    let release: ((token: BearerToken) => void) | undefined;
+    const provider: TokenProvider = signal => {
+      providerSignal = signal;
+      return new Promise<BearerToken>(resolve => {
+        release = resolve;
+      });
+    };
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const first = cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: c1.signal,
+    });
+    const second = cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: c2.signal,
+    });
+
+    expect(providerSignal).toBeDefined();
+    expect(providerSignal).not.toBe(c1.signal);
+    expect(providerSignal).not.toBe(c2.signal);
+    expect(providerSignal?.aborted).toBe(false);
+
+    // First caller leaves; second is still waiting -> fetch signal stays live.
+    const reason1 = new Error('caller 1 cancelled');
+    c1.abort(reason1);
+    const err1 = (await rejectionOf(first)) as Error;
+    expect(err1).toBeInstanceOf(CancellationError);
+    expect(err1.cause).toBe(reason1);
+    expect(providerSignal?.aborted).toBe(false);
+
+    // Second caller gets the token when the provider resolves.
+    release?.(createBearerToken('t1', 10_000));
+    expect((await second).token).toBe('t1');
+    expect(providerSignal?.aborted).toBe(false);
+  });
+});
+
+describe('BearerTokenCache: last-waiter abort clears the slot (AUTH-34, #132)', () => {
+  test('when the LAST waiting caller aborts, the fetch AbortSignal aborts and the slot is freed immediately', async () => {
+    const timer = controlledSleep();
+    const cache = new BearerTokenCache({sleep: timer.sleep});
+    const receivedSignals: (AbortSignal | undefined)[] = [];
+    let calls = 0;
+    const provider: TokenProvider = signal => {
+      calls += 1;
+      receivedSignals.push(signal);
+      if (calls === 1) return new Promise<never>(() => undefined); // hung provider ignoring signal
+      return Promise.resolve(createBearerToken('fresh', 10_000));
+    };
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const first = cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: c1.signal,
+    });
+    const second = cache.stamp({
+      provider,
+      marginMs: 0,
+      nowMs: 0,
+      signal: c2.signal,
+    });
+    expect(calls).toBe(1);
+
+    c1.abort(new Error('first left'));
+    expect(receivedSignals[0]?.aborted).toBe(false);
+
+    // Last waiter leaves -> provider signal AND deadline timer abort synchronously, slot clears.
+    const reason2 = new Error('second left');
+    c2.abort(reason2);
+    expect(receivedSignals[0]?.aborted).toBe(true);
+    expect(timer.signals[0]?.aborted).toBe(true);
+
+    expect(await rejectionOf(first)).toBeInstanceOf(CancellationError);
+    const err2 = (await rejectionOf(second)) as Error;
+    expect(err2).toBeInstanceOf(CancellationError);
+    expect(err2.cause).toBe(reason2);
+
+    // Next call starts a fresh fetch cleanly rather than joining the abandoned hung one.
+    const recovered = await cache.stamp(fetchWith(provider, 0, 0));
+    expect(recovered.token).toBe('fresh');
+    expect(calls).toBe(2);
+  });
+});
+
+describe('BearerTokenCache: synchronous abort inside provider (AUTH-34, #132)', () => {
+  test('a caller signal aborted synchronously inside the provider still rejects and abandons the fetch', async () => {
+    const cache = new BearerTokenCache();
+    const controller = new AbortController();
+    let providerSignal: AbortSignal | undefined;
+    const provider: TokenProvider = signal => {
+      providerSignal = signal;
+      controller.abort(new Error('aborted synchronously'));
+      return new Promise<never>(() => undefined);
+    };
+
+    const error = (await rejectionOf(
+      cache.stamp({provider, marginMs: 0, nowMs: 0, signal: controller.signal}),
+    )) as Error;
+
+    expect(error).toBeInstanceOf(CancellationError);
+    expect(providerSignal?.aborted).toBe(true);
+
+    const recovered = await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('ok', 10_000)).provider,
+        0,
+        0,
+      ),
+    );
+    expect(recovered.token).toBe('ok');
+  });
+});
+
+describe('BearerTokenCache: background refresh signal lifetime (AUTH-37, #132)', () => {
+  test('a background refresh outlives the triggering caller cancelling its own signal (AUTH-37)', async () => {
+    const cache = new BearerTokenCache();
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 1000)).provider,
+        500,
+        0,
+      ),
+    );
+
+    let bgSignal: AbortSignal | undefined;
+    let releaseBg: ((token: BearerToken) => void) | undefined;
+    const bgProvider: TokenProvider = signal => {
+      bgSignal = signal;
+      return new Promise<BearerToken>(resolve => {
+        releaseBg = resolve;
+      });
+    };
+
+    const controller = new AbortController();
+    const stale = await cache.stamp({
+      provider: bgProvider,
+      marginMs: 500,
+      nowMs: 900,
+      signal: controller.signal,
+    });
+    expect(stale.token).toBe('t1');
+
+    // Triggering caller cancels after receiving t1; the background refresh keeps running.
+    controller.abort();
+    expect(bgSignal?.aborted).toBe(false);
+
+    releaseBg?.(createBearerToken('t2', 10_000));
+    await drainMacrotask();
+    const refreshed = await cache.stamp(
+      fetchWith(unexpectedProvider('t2 is cached'), 500, 900),
+    );
+    expect(refreshed.token).toBe('t2');
+  });
+});
+
+describe('BearerTokenCache: foreground fetch promoted to background (AUTH-37, #132)', () => {
+  test('a foreground fetch joined by an expiring-zone background hit stays alive after the foreground waiter aborts', async () => {
+    const cache = new BearerTokenCache();
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 1000)).provider,
+        500,
+        0,
+      ),
+    );
+
+    let bgSignal: AbortSignal | undefined;
+    let release: ((token: BearerToken) => void) | undefined;
+    const slow: TokenProvider = signal => {
+      bgSignal = signal;
+      return new Promise<BearerToken>(resolve => {
+        release = resolve;
+      });
+    };
+
+    // Start a foreground post-eviction fetch (without clearing cached), then promote it via expiring hit.
+    const ac = new AbortController();
+    const fg = cache.refreshPostEviction({
+      provider: slow,
+      marginMs: 500,
+      nowMs: 900,
+      signal: ac.signal,
+    });
+    const stale = await cache.stamp(fetchWith(slow, 500, 900));
+    expect(stale.token).toBe('t1');
+
+    ac.abort();
+    expect(await rejectionOf(fg)).toBeInstanceOf(CancellationError);
+    expect(bgSignal?.aborted).toBe(false);
+
+    release?.(createBearerToken('t2', 10_000));
+    await drainMacrotask();
+    const after = await cache.stamp(
+      fetchWith(unexpectedProvider('t2 is cached'), 500, 900),
+    );
+    expect(after.token).toBe('t2');
+  });
+});
+
+describe('BearerTokenCache: default fetch timeout and late settlement (AUTH-34, #132)', () => {
+  test('enforces the 30 000 ms default timeout, aborts the provider signal with TimeoutError, and frees the slot', async () => {
+    const timer = controlledSleep();
+    const cache = new BearerTokenCache({sleep: timer.sleep});
+    let calls = 0;
+    let hungSignal: AbortSignal | undefined;
+    let resolveLate: ((token: BearerToken) => void) | undefined;
+    const provider: TokenProvider = signal => {
+      calls += 1;
+      if (calls === 1) {
+        hungSignal = signal;
+        return new Promise<BearerToken>(resolve => {
+          resolveLate = resolve;
+        });
+      }
+      return Promise.resolve(createBearerToken('fresh', 10_000));
+    };
+
+    const waiter1 = cache.stamp(fetchWith(provider, 0, 0));
+    const waiter2 = cache.stamp(fetchWith(provider, 0, 0));
+    expect(calls).toBe(1);
+    expect(timer.requestedDurations).toEqual([DEFAULT_BEARER_FETCH_TIMEOUT_MS]);
+    expect(DEFAULT_BEARER_FETCH_TIMEOUT_MS).toBe(30_000);
+
+    // Fire the 30 s deadline while the provider ignores the signal.
+    timer.fire(0);
+    const [err1, err2] = await Promise.all([
+      rejectionOf(waiter1),
+      rejectionOf(waiter2),
+    ]);
+
+    expect(err1).toBeInstanceOf(TransportFailureError);
+    expect(err2).toBeInstanceOf(TransportFailureError);
+    expect(hungSignal?.aborted).toBe(true);
+    expect(hungSignal !== undefined && isTimeoutSignal(hungSignal)).toBe(true);
+
+    // Slot was cleared, so the next caller fetches cleanly.
+    const next = await cache.stamp(fetchWith(provider, 0, 0));
+    expect(next.token).toBe('fresh');
+    expect(calls).toBe(2);
+
+    // Even if the timed-out provider resolves late, it cannot overwrite the newer cached token.
+    resolveLate?.(createBearerToken('stale-late', 10_000));
+    await drainMacrotask();
+    const served = await cache.stamp(
+      fetchWith(unexpectedProvider('fresh is still cached'), 0, 0),
+    );
+    expect(served.token).toBe('fresh');
+  });
+
+  test('a timed-out provider rejecting late never surfaces as an unhandled rejection', async () => {
+    const timer = controlledSleep();
+    const cache = new BearerTokenCache({sleep: timer.sleep});
+    let rejectLate: ((reason: Error) => void) | undefined;
+    const provider: TokenProvider = () =>
+      new Promise<BearerToken>((_resolve, reject) => {
+        rejectLate = reject;
+      });
+
+    const pending = cache.stamp(fetchWith(provider, 0, 0));
+    timer.fire(0);
+    expect(await rejectionOf(pending)).toBeInstanceOf(TransportFailureError);
+
+    rejectLate?.(new Error('late provider error after timeout'));
+    await drainMacrotask();
+  });
+});
+
+describe('BearerTokenCache: deadline timer cleanup and option validation (AUTH-34, #132)', () => {
+  test('cancels the deadline timer immediately when a fetch settles normally or fails', async () => {
+    const timer = controlledSleep();
+    const cache = new BearerTokenCache({sleep: timer.sleep});
+
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 10_000)).provider,
+        0,
+        0,
+      ),
+    );
+    expect(timer.signals[0]?.aborted).toBe(true);
+
+    cache.evict('Bearer t1');
+    await rejectionOf(
+      cache.stamp(fetchWith(() => Promise.reject(new Error('boom')), 0, 0)),
+    );
+    expect(timer.signals[1]?.aborted).toBe(true);
+  });
+
+  test('rejects a non-positive or non-finite fetchTimeoutMs at construction', () => {
+    expect(() => new BearerTokenCache({fetchTimeoutMs: 0})).toThrow(
+      InvariantViolation,
+    );
+    expect(() => new BearerTokenCache({fetchTimeoutMs: -5})).toThrow(
+      InvariantViolation,
+    );
+    expect(() => new BearerTokenCache({fetchTimeoutMs: Number.NaN})).toThrow(
+      InvariantViolation,
+    );
+    expect(
+      () => new BearerTokenCache({fetchTimeoutMs: Number.POSITIVE_INFINITY}),
+    ).toThrow(InvariantViolation);
+  });
+});
+
+describe('BearerTokenCache: background refresh timeout (AUTH-34/AUTH-37, #132)', () => {
+  test('a hung background refresh also times out, logs, and frees the slot', async () => {
+    const {createLogger, setGlobalLogger, NOOP_LOGGER} =
+      await import('../observability/logger.js');
+    const events: Map<string, unknown>[] = [];
+    setGlobalLogger(
+      createLogger((_level, fields) => {
+        events.push(new Map(fields));
+      }),
+    );
+
+    try {
+      const timer = controlledSleep();
+      const cache = new BearerTokenCache({sleep: timer.sleep});
+      await cache.stamp(
+        fetchWith(
+          providerReturning(createBearerToken('t1', 1000)).provider,
+          500,
+          0,
+        ),
+      );
+
+      let bgSignal: AbortSignal | undefined;
+      const hungBg: TokenProvider = signal => {
+        bgSignal = signal;
+        return new Promise<never>(() => undefined);
+      };
+
+      const stale = await cache.stamp(fetchWith(hungBg, 500, 900));
+      expect(stale.token).toBe('t1');
+
+      // Fire the background refresh's timeout (index 1: index 0 was the initial priming fetch).
+      timer.fire(1);
+      await drainMacrotask();
+
+      expect(bgSignal?.aborted).toBe(true);
+      expect(
+        events.filter(e => e.get('event') === 'http.auth.bearerRefreshFailed'),
+      ).toHaveLength(1);
+
+      // Once t1 expires, the next call fetches cleanly because the hung background slot was freed.
+      const fresh = await cache.stamp(
+        fetchWith(
+          providerReturning(createBearerToken('t2', 10_000)).provider,
+          500,
+          2000,
+        ),
+      );
+      expect(fresh.token).toBe('t2');
+    } finally {
+      setGlobalLogger(NOOP_LOGGER);
+    }
   });
 });

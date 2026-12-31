@@ -113,10 +113,70 @@ const client = standardResilience(undiciTransport(), {
 });
 ```
 
-`TokenProvider` is `() => Promise<BearerToken>`. The cache refreshes a token `marginMs` before its
+`TokenProvider` is `(signal?: AbortSignal) => Promise<BearerToken>`. Existing zero-argument
+providers remain valid; providers that accept `signal` receive a fetch-scoped `AbortSignal` owned
+by the cache (not by any single caller). The cache refreshes a token `marginMs` before its
 `expiresAt`, and **concurrent refreshes are serialized** — a burst of calls arriving at expiry mints
 one token, not one per call (`XCUT-12`). A provider returning a null or already-expired token is an
 `AuthResolutionError` (`AUTH-35`), not a request sent with a dead token.
+
+**Fetch deadlines and cancellation.** If one caller cancels while another coalesced caller is still
+waiting, only the cancelling caller rejects (`CancellationError`) and the shared fetch keeps
+running. When the **last** waiting caller cancels, or when the cache's default **30-second fetch
+timeout** elapses, the cache aborts the fetch's `AbortSignal` and clears the in-flight slot so a
+hung provider cannot block later calls (timed-out callers receive `TransportFailureError`).
+
+**Fetching tokens through the same client.** Calling `client.send(...)` from inside that client's
+own `TokenProvider` without overriding auth re-enters the same bearer cache and immediately fails
+with `AuthResolutionError` (instead of overflowing the stack or deadlocking). To send the token
+request through the same client — reusing its transport, retries, and logging — attach a per-call
+`NO_AUTH` requirement via `RequestOptions.auth` and forward `signal`:
+
+```typescript
+import {
+  Request,
+  RequestOptions,
+  createAuthDescriptor,
+  createAuthRequirement,
+  createBearerToken,
+  standardResilience,
+  type Response,
+  type Runtime,
+} from '@dexpace/core';
+import {undiciTransport} from '@dexpace/transport-undici';
+
+declare function parseTokenResponse(
+  response: Response,
+): Promise<{token: string; expiresAt: number}>;
+
+const noAuth = RequestOptions.newBuilder()
+  .auth(createAuthDescriptor([createAuthRequirement('NO_AUTH')]))
+  .build();
+const tokenRequest = Request.newBuilder()
+  .method('POST')
+  .url('https://auth.example.com/oauth/token')
+  .build();
+
+const client: Runtime = standardResilience(undiciTransport(), {
+  auth: {
+    credentials: {
+      bearer: {
+        provider: async signal => {
+          const response = await client.send(tokenRequest, noAuth, signal);
+          try {
+            const {token, expiresAt} = await parseTokenResponse(response);
+            return createBearerToken(token, expiresAt);
+          } finally {
+            await response.close();
+          }
+        },
+        marginMs: 60_000,
+      },
+    },
+    tiers: {client: createAuthDescriptor([createAuthRequirement('OAUTH2')])},
+  },
+});
+```
 
 ## The HTTPS guard
 

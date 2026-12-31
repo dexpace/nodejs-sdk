@@ -82,8 +82,9 @@ function noAuthSettings(): AuthStepSettings {
  * @throws PlaintextCredentialError — from the returned runtime's `send()` — when a credentialed scheme
  *   meets a non-HTTPS URL (AUTH-28).
  * @throws AuthResolutionError — from the returned runtime's `send()` — when no configured credential
- *   satisfies the resolved auth tier (AUTH-6; AUTH-4 governs only WHICH tier is selected), or a token
- *   provider returns a null or already-expired token (AUTH-35).
+ *   satisfies the resolved auth tier (AUTH-6; AUTH-4 governs only WHICH tier is selected), a token
+ *   provider returns a null or already-expired token (AUTH-35), or a token provider re-enters its
+ *   own client without a per-call `NO_AUTH` override.
  * @throws HeaderValidationError — from the returned runtime's `send()` — when credential material
  *   will not fit in a header value (HTTP-18).
  * @throws SchemeDowngradeError — from the returned runtime's `send()` — when a redirect attempts an HTTPS to HTTP downgrade not permitted by settings (REDIR-14/15).
