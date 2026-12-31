@@ -75,7 +75,9 @@ describe('FakeTransport', () => {
 
 describe('countingResponse', () => {
   test('reports the requested status', () => {
-    expect(countingResponse(503).response.status).toEqual(Status.of(503));
+    const {status} = countingResponse(503).response;
+    expect(status.code).toBe(503);
+    expect(status).toBe(Status.of(503));
   });
 
   test('cancelCount observes close without patching the frozen Response', async () => {

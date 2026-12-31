@@ -95,7 +95,10 @@ describe('Runtime.send empty pipeline (PIPE-9)', () => {
     const response = await runtime.send(request, undefined, signal);
 
     expect(response).toBe(canned);
-    expect(transport.calls).toEqual([{request, options: undefined, signal}]);
+    expect(transport.calls).toHaveLength(1);
+    expect(transport.calls[0]?.request).toBe(request);
+    expect(transport.calls[0]?.options).toBeUndefined();
+    expect(transport.calls[0]?.signal).toBe(signal);
     // A delta, not an absolute size: `contextStore` is process-wide, so a sibling test file sharing the
     // process must not be able to turn this assertion red (styleguide 11.7 -- tests survive any order).
     expect(contextStore.size).toBe(sizeBefore);

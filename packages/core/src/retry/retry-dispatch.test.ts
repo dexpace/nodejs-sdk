@@ -13,7 +13,7 @@ import {Request} from '../http/request.js';
 import type {Response} from '../http/response.js';
 import {IoError} from '../io/errors.js';
 import {idempotencyKeyStep} from '../recovery/idempotency-key.js';
-import {failure, success, type Outcome} from '../recovery/outcome.js';
+import {success, type Outcome} from '../recovery/outcome.js';
 import {RequestRecoveryChain} from '../recovery/request-chain.js';
 import {
   ResponseRecoveryChain,
@@ -241,7 +241,10 @@ describe('dispatchWithRetry and a failing request chain (RECOV-2)', () => {
 
     expect(thrown).toBe(boom);
     expect(transport.sendCount).toBe(0);
-    expect(seen).toEqual([failure(boom)]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.kind).toBe('failure');
+    if (seen[0]?.kind !== 'failure') return;
+    expect(seen[0].error).toBe(boom);
   });
 
   test('a recovery step may still convert that failure into a success', async () => {

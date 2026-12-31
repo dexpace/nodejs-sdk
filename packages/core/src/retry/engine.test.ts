@@ -210,7 +210,9 @@ describe('status-driven retry (RETRY-36)', () => {
     );
 
     expect(dispatch.calls).toHaveLength(3);
-    expect(outcome).toEqual(success(third.response));
+    expect(outcome.kind).toBe('success');
+    if (outcome.kind !== 'success') return;
+    expect(outcome.value).toBe(third.response);
   });
 
   test('each discarded response is released before the next attempt (RETRY-35)', async () => {
@@ -237,7 +239,9 @@ describe('status-driven retry (RETRY-36)', () => {
       configOf({maxAttempts: 1}),
     );
 
-    expect(outcome).toEqual(success(only.response));
+    expect(outcome.kind).toBe('success');
+    if (outcome.kind !== 'success') return;
+    expect(outcome.value).toBe(only.response);
     expect(only.cancelCount()).toBe(0);
   });
 
@@ -251,7 +255,9 @@ describe('status-driven retry (RETRY-36)', () => {
       configOf({fixedDelayMs: 0}),
     );
 
-    expect(outcome).toEqual(success(only.response));
+    expect(outcome.kind).toBe('success');
+    if (outcome.kind !== 'success') return;
+    expect(outcome.value).toBe(only.response);
     expect(only.cancelCount()).toBe(0);
   });
 });
@@ -601,7 +607,9 @@ describe('the trail -- skip-self and single-attempt shapes (RETRY-34)', () => {
       configOf({maxAttempts: 3, fixedDelayMs: 0}),
     );
 
-    expect(outcome).toEqual(failure(reused));
+    expect(outcome.kind).toBe('failure');
+    if (outcome.kind !== 'failure') return;
+    expect(outcome.error).toBe(reused);
     // Skip-self leaves nothing at all for a transport that reuses one instance across attempts.
     expect(retryAttempts(reused)).toEqual([]);
   });
@@ -610,9 +618,11 @@ describe('the trail -- skip-self and single-attempt shapes (RETRY-34)', () => {
     const only = new TypeError('not retryable');
     const dispatch = scriptedDispatch([failure(only)]);
 
-    expect(await runWithRetry(GET, dispatch, configOf())).toEqual(
-      failure(only),
-    );
+    const outcome = await runWithRetry(GET, dispatch, configOf());
+
+    expect(outcome.kind).toBe('failure');
+    if (outcome.kind !== 'failure') return;
+    expect(outcome.error).toBe(only);
     expect(retryAttempts(only)).toEqual([]);
   });
 
@@ -826,7 +836,9 @@ describe('cancellation while an attempt is in flight (RETRY-32)', () => {
 
     // Not a leak: ownership transfers to the caller, which is the only reader that could close it.
     // RETRY-32's "closed rather than leaked" bites on responses the ENGINE discards, above.
-    expect(outcome).toEqual(success(arriving.response));
+    expect(outcome.kind).toBe('success');
+    if (outcome.kind !== 'success') return;
+    expect(outcome.value).toBe(arriving.response);
     expect(arriving.cancelCount()).toBe(0);
   });
 

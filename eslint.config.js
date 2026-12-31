@@ -5,6 +5,7 @@ import tseslint from 'typescript-eslint';
 import gts from 'gts';
 import globals from 'globals';
 import eslintComments from '@eslint-community/eslint-plugin-eslint-comments';
+import {noPrivateFieldDeepEqualRule} from './scripts/eslint-no-private-field-deep-equal.mjs';
 
 // gts enables `prettier/prettier` with no inline options — its actual style
 // lives in `gts/.prettierrc.json`, which Prettier resolves by walking up from
@@ -57,7 +58,14 @@ export default defineConfig(
       ...tseslint.configs.strictTypeChecked,
       ...tseslint.configs.stylisticTypeChecked,
     ],
-    plugins: {'@eslint-community/eslint-comments': eslintComments},
+    plugins: {
+      '@eslint-community/eslint-comments': eslintComments,
+      dexpace: {
+        rules: {
+          'no-private-field-deep-equal': noPrivateFieldDeepEqualRule,
+        },
+      },
+    },
     languageOptions: {
       parserOptions: {
         project: null,
@@ -65,6 +73,9 @@ export default defineConfig(
       },
     },
     rules: {
+      // Domain models keep all state in `#private` fields, which deep-equality matchers
+      // (`toEqual`, `toStrictEqual`, etc.) cannot observe — distinct instances compare equal.
+      'dexpace/no-private-field-deep-equal': 'error',
       'max-lines-per-function': [
         'error',
         {max: 70, skipComments: true, skipBlankLines: false},
