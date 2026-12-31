@@ -30,6 +30,7 @@ import {
   producerFailure,
   pumpBody,
   requireValidDefaultTimeoutMs,
+  toBodyReadFailure,
   toDispatchFailure,
   type BodyPump,
   type ForkedSignal,
@@ -385,17 +386,25 @@ function toDemandDrivenStream(body: Readable): ReadableStream<Uint8Array> {
     Uint8Array,
     undefined
   >;
+  let cancelled = false;
+  const isCancelled = (): boolean => cancelled;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      if (isCancelled()) return;
       try {
         const {done, value} = await chunks.next();
+        if (isCancelled()) return;
         if (done) controller.close();
         else controller.enqueue(value);
       } catch (error) {
-        controller.error(error);
+        if (isCancelled()) return;
+        controller.error(
+          toBodyReadFailure(error, 'undici response body could not be read'),
+        );
       }
     },
     cancel(reason) {
+      cancelled = true;
       body.destroy(reason instanceof Error ? reason : undefined);
     },
   });

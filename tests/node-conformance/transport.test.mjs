@@ -23,7 +23,10 @@
 // HTTP-35 (a defaultTimeoutMs AbortSignal.timeout() cannot take is refused at the factory -- Node
 // throws RangeError for two of the values Bun accepts),
 // TRANSPORT-25 (the response body is a lazily-read stream and close releases it), TRANSPORT-29/SEAM-12
-// (concurrent sends), SEAM-16 (an abort after delivery must not close the delivered body).
+// (concurrent sends), SEAM-16 (an abort after delivery must not close the delivered body),
+// SERDE-12/TRANSPORT-20/SSE-29 (a connection lost mid-body maps to TransportFailureError across
+// response.text()/bytes(), decodeResponse()/decodeSuccessResponse(), and sseStreamFrom() without
+// wrapping the stored stream error as a second release failure).
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {after, before, describe, it} from 'node:test';
@@ -31,7 +34,18 @@ import {mkdtemp, rm, truncate, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {Headers, isIoError, Request, RequestOptions} from '@dexpace/core';
+import {
+  decodeResponse,
+  decodeSuccessResponse,
+  DeserializationError,
+  Headers,
+  isIoError,
+  Request,
+  RequestOptions,
+  sseStreamFrom,
+  TransportFailureError,
+} from '@dexpace/core';
+import {jsonSerde} from '@dexpace/codec-json';
 import {fileBody} from '@dexpace/body-file';
 import {fetchTransport} from '@dexpace/transport-fetch';
 import {undiciTransport} from '@dexpace/transport-undici';
@@ -121,6 +135,44 @@ describe('the transport adapters on the Node runtime', () => {
           'content-length': String(FIXED_LENGTH_BODY.length),
         });
         res.end(FIXED_LENGTH_BODY);
+        return;
+      }
+      if (pathname === '/drop-body-cl') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': '1000',
+        });
+        res.write('{"partial":');
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 20);
+        return;
+      }
+      if (pathname === '/drop-body-chunked') {
+        res.writeHead(200, {'content-type': 'application/json'});
+        res.write('{"partial":');
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 20);
+        return;
+      }
+      if (pathname === '/drop-body-500') {
+        res.writeHead(500, {
+          'content-type': 'application/json',
+          'content-length': '1000',
+        });
+        res.write('{"error":');
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 20);
+        return;
+      }
+      if (pathname === '/drop-body-sse') {
+        res.writeHead(200, {'content-type': 'text/event-stream'});
+        res.write('data: first\n\n');
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 20);
         return;
       }
       const chunks = [];
@@ -573,6 +625,130 @@ describe('the transport adapters on the Node runtime', () => {
           } finally {
             await transport.close();
             await rm(shortDir, {recursive: true, force: true});
+          }
+        });
+      });
+
+      describe('connection lost while reading a body (SERDE-12, TRANSPORT-20, SSE-29)', () => {
+        const serde = jsonSerde();
+        const passthrough = {schema: {parse: input => input}, typeName: 'Dto'};
+
+        for (const path of ['/drop-body-cl', '/drop-body-chunked']) {
+          it(`surfaces TransportFailureError from response.text() and response.bytes() (${path})`, async () => {
+            const transport = makeTransport();
+            try {
+              const resText = await transport.send(
+                Request.newBuilder().url(`${origin}${path}`).build(),
+              );
+              await assert.rejects(resText.text(), error => {
+                assert.ok(
+                  error instanceof TransportFailureError,
+                  `expected TransportFailureError, got ${error?.constructor?.name}: ${error?.message}`,
+                );
+                assert.equal(isIoError(error), true);
+                assert.ok(error.cause !== undefined);
+                return true;
+              });
+              await resText.close();
+
+              const resBytes = await transport.send(
+                Request.newBuilder().url(`${origin}${path}`).build(),
+              );
+              await assert.rejects(resBytes.bytes(), error => {
+                assert.ok(error instanceof TransportFailureError);
+                assert.equal(isIoError(error), true);
+                return true;
+              });
+              await resBytes.close();
+            } finally {
+              await transport.close();
+            }
+          });
+
+          it(`propagates TransportFailureError from decodeResponse() without DeserializationError or SuppressedError (${path})`, async () => {
+            const transport = makeTransport();
+            try {
+              const response = await transport.send(
+                Request.newBuilder().url(`${origin}${path}`).build(),
+              );
+              await assert.rejects(
+                decodeResponse(response, serde.deserializer, passthrough),
+                error => {
+                  assert.ok(
+                    error instanceof TransportFailureError,
+                    `expected TransportFailureError, got ${error?.constructor?.name}: ${error?.message}`,
+                  );
+                  assert.equal(error instanceof DeserializationError, false);
+                  assert.equal(isIoError(error), true);
+                  assert.ok(error.cause !== undefined);
+                  return true;
+                },
+              );
+              await response.close();
+            } finally {
+              await transport.close();
+            }
+          });
+        }
+
+        it('propagates TransportFailureError from decodeSuccessResponse() on 200 and 500 mid-body drops', async () => {
+          const transport = makeTransport();
+          try {
+            for (const path of ['/drop-body-cl', '/drop-body-500']) {
+              const response = await transport.send(
+                Request.newBuilder().url(`${origin}${path}`).build(),
+              );
+              await assert.rejects(
+                decodeSuccessResponse(
+                  response,
+                  serde.deserializer,
+                  passthrough,
+                ),
+                error => {
+                  assert.ok(
+                    error instanceof TransportFailureError,
+                    `expected TransportFailureError for ${path}, got ${error?.constructor?.name}`,
+                  );
+                  assert.equal(isIoError(error), true);
+                  return true;
+                },
+              );
+              await response.close();
+            }
+          } finally {
+            await transport.close();
+          }
+        });
+
+        it('surfaces TransportFailureError from sseStreamFrom() without SuppressedError', async () => {
+          const transport = makeTransport();
+          try {
+            const response = await transport.send(
+              Request.newBuilder().url(`${origin}/drop-body-sse`).build(),
+            );
+            const stream = sseStreamFrom(response);
+            const seen = [];
+            await assert.rejects(
+              async () => {
+                for await (const event of stream) {
+                  seen.push(event.data.join('\n'));
+                }
+              },
+              error => {
+                assert.ok(
+                  error instanceof TransportFailureError,
+                  `expected TransportFailureError, got ${error?.constructor?.name}: ${error?.message}`,
+                );
+                assert.equal(isIoError(error), true);
+                assert.ok(error.cause !== undefined);
+                return true;
+              },
+            );
+            assert.deepEqual(seen, ['first']);
+            await stream.close();
+            await response.close();
+          } finally {
+            await transport.close();
           }
         });
       });

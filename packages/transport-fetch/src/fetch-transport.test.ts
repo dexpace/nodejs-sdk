@@ -429,3 +429,55 @@ describe('fetchTransport producer-failure race (TRANSPORT-9, SEAM-30)', () => {
     expect(dispatched?.aborted).toBe(false);
   });
 });
+
+describe('fetchTransport response-body error mapping (SERDE-12, TRANSPORT-20)', () => {
+  test('maps a native body stream failure to TransportFailureError with its cause intact', async () => {
+    const native = new TypeError('terminated', {
+      cause: new Error('other side closed'),
+    });
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          if (pulls === 1) {
+            controller.enqueue(new TextEncoder().encode('partial'));
+            return;
+          }
+          controller.error(native);
+        },
+      },
+      {highWaterMark: 0},
+    );
+    const transport = fetchTransport({
+      fetch: () =>
+        Promise.resolve(new globalThis.Response(body, {status: 200})),
+    });
+    const response = await transport.send(
+      Request.newBuilder().url('http://127.0.0.1:1/x').build(),
+    );
+    const error = await rejection(response.text());
+    expect(error).toBeInstanceOf(TransportFailureError);
+    expect(isIoError(error)).toBe(true);
+    expect((error as TransportFailureError).cause).toBe(native);
+    await response.close();
+  });
+
+  test('does not double-wrap a DexpaceError already raised by the body stream', async () => {
+    const existing = new TransportFailureError('already typed');
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(existing);
+      },
+    });
+    const transport = fetchTransport({
+      fetch: () =>
+        Promise.resolve(new globalThis.Response(body, {status: 200})),
+    });
+    const response = await transport.send(
+      Request.newBuilder().url('http://127.0.0.1:1/x').build(),
+    );
+    expect(await rejection(response.text())).toBe(existing);
+    await response.close();
+  });
+});

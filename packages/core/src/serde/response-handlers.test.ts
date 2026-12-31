@@ -6,6 +6,9 @@
 // `IoError`, whose tree is FLAT), SERDE-28 (status-aware routing, preserved ETag/Location).
 import {expect, test} from 'bun:test';
 import {HttpStatusError} from '../body/http-status-error.js';
+import {Protocol} from '../http/protocol.js';
+import {Request} from '../http/request.js';
+import {Response} from '../http/response.js';
 import {Status} from '../http/status.js';
 import {
   AllocationLimitError,
@@ -13,6 +16,7 @@ import {
   EndOfStreamError,
   IoError,
   SourceContractViolationError,
+  TransportFailureError,
 } from '../io/errors.js';
 import type {DecodeTarget, Deserializer, Schema} from '../seams/serde.js';
 import type {SuppressedErrorLike} from '../suppress.js';
@@ -472,4 +476,84 @@ test('two concurrent decodes of one response: the loser reports contention, not 
   expect(rejected[0]?.reason).toBeInstanceOf(TypeError);
   expect(rejected[0]?.reason).not.toBeInstanceOf(DeserializationError);
   expect(closes()).toBe(2);
+});
+
+// --- real Response with an errored body stream (SERDE-12, #125) --------------------------------
+
+/** Conforming deserializer that always releases its reader lock (SERDE-3), matching `@dexpace/codec-json`. */
+const releasingJsonish: Deserializer = {
+  deserialize<T>(data: Uint8Array, target: DecodeTarget<T>): T {
+    return jsonish.deserialize(data, target);
+  },
+  async deserializeFrom<T>(
+    source: ReadableStream<Uint8Array>,
+    target: DecodeTarget<T>,
+    options?: {readonly signal?: AbortSignal | undefined},
+  ): Promise<T> {
+    options?.signal?.throwIfAborted();
+    const reader = source.getReader();
+    const chunks: Uint8Array[] = [];
+    try {
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const text = chunks.map(c => new TextDecoder().decode(c)).join('');
+    return target.schema.parse(JSON.parse(text) as unknown);
+  },
+};
+
+function realResponse(
+  code: number,
+  body: ReadableStream<Uint8Array>,
+): Response {
+  return Response.newBuilder()
+    .request(Request.newBuilder().url('https://example.com/items').build())
+    .protocol(Protocol.HTTP_1_1)
+    .status(Status.of(code))
+    .body(body)
+    .build();
+}
+
+test('decodeResponse on a real Response propagates TransportFailureError directly without SuppressedError (SERDE-12)', async () => {
+  const failure = new TransportFailureError('other side closed');
+  const response = realResponse(200, failingBody(failure));
+
+  const caught = await rejection(
+    decodeResponse(response, releasingJsonish, dtoTarget),
+  );
+
+  expect(caught).toBe(failure);
+  expect(caught).not.toBeInstanceOf(DeserializationError);
+  // Closing again in a finally block must not echo the stored read error as a release failure.
+  await response.close();
+});
+
+test('decodeSuccessResponse on a real 500 Response propagates TransportFailureError without SuppressedError (SERDE-12)', async () => {
+  const failure = new TransportFailureError('other side closed');
+  const response = realResponse(500, failingBody(failure));
+
+  const caught = await rejection(
+    decodeSuccessResponse(response, releasingJsonish, dtoTarget),
+  );
+
+  expect(caught).toBe(failure);
+  await response.close();
+});
+
+test('decodeResponse on a real Response with a foreign errored body does not report the stored error as a second release failure', async () => {
+  const foreign = new Error('ECONNRESET');
+  const response = realResponse(200, failingBody(foreign));
+
+  const caught = await rejection(
+    decodeResponse(response, releasingJsonish, dtoTarget),
+  );
+
+  expect(caught).toBeInstanceOf(DeserializationError);
+  expect((caught as DeserializationError).cause).toBe(foreign);
+  await response.close();
 });

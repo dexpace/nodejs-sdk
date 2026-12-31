@@ -147,13 +147,33 @@ export class RetentionWindow {
     this.#queue.close();
     const reader = this.#reader;
     if (reader === undefined) return;
+    // Observe `reader.closed` before cancelling/unlocking so an already-errored stream's stored
+    // error (which `reader.cancel()` echoes per WHATWG Streams `ReadableStreamCancel` step 3) is
+    // distinguished from a genuine `cancel()` failure, and never leaks an unhandled rejection.
+    let storedError: {readonly error: unknown} | undefined;
+    const closedObserved = reader.closed.then(
+      () => undefined,
+      (error: unknown) => {
+        storedError = {error};
+      },
+    );
+    let cancelFailure: {readonly error: unknown} | undefined;
     try {
       await reader.cancel();
+    } catch (error: unknown) {
+      cancelFailure = {error};
     } finally {
       // `cancel()` cancels the STREAM; it never releases the reader's lock — only `releaseLock()` does,
       // and without it the caller's ReadableStream stays locked forever. Runs even when the cancel
       // rejects, because a stream that failed to cancel is exactly the one whose lock must not leak.
       reader.releaseLock();
+    }
+    await closedObserved;
+    if (
+      cancelFailure !== undefined &&
+      (storedError === undefined || cancelFailure.error !== storedError.error)
+    ) {
+      throw cancelFailure.error;
     }
   }
 

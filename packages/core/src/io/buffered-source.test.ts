@@ -158,3 +158,47 @@ describe('BufferedSource host-native bridge (IO-16)', () => {
     expect(source.closed).toBe(true);
   });
 });
+
+describe('closing an errored source (BODY-15, SSE-29)', () => {
+  test('closing after a read error resolves cleanly without repeating the stored stream error', async () => {
+    const failure = new Error('socket dropped mid-body');
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(failure);
+      },
+    });
+    const source = BufferedSource.overStream(stream);
+    let caught: unknown;
+    try {
+      await source.readBytes();
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect(caught).toBe(failure);
+    // Cancelling an already-errored ReadableStream echoes `failure` back; close() must release the
+    // reader lock and resolve rather than reporting the read failure a second time.
+    await source.close();
+    expect(stream.locked).toBe(false);
+  });
+
+  test('closing a live stream whose cancel genuinely fails still rejects', async () => {
+    const cancelError = new Error('cancel exploded');
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes(1));
+      },
+      cancel() {
+        throw cancelError;
+      },
+    });
+    const source = BufferedSource.overStream(stream);
+    let caught: unknown;
+    try {
+      await source.close();
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect(caught).toBe(cancelError);
+    expect(stream.locked).toBe(false);
+  });
+});

@@ -5,6 +5,7 @@
 // was read), HTTP-41/BODY-16 (convenience readers close in a finally-style guarantee), HTTP-42
 // (charset default and UTF-8 fallback)
 import {describe, expect, test} from 'bun:test';
+import {TransportFailureError} from '../io/errors.js';
 import {Headers} from './headers.js';
 import {Protocol} from './protocol.js';
 import {Request} from './request.js';
@@ -239,6 +240,59 @@ describe('close (HTTP-41/BODY-15, HTTP-43)', () => {
       Object.getOwnPropertyNames(Object.getPrototypeOf(response)),
     ).not.toContain('undefined');
     expect(typeof response.close).toBe('function');
+  });
+});
+
+describe('closing an already-errored body (BODY-15, BODY-16)', () => {
+  test('closing an already-errored body resolves cleanly without repeating the read error', async () => {
+    const failure = new TransportFailureError('other side closed');
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('partial'));
+        controller.error(failure);
+      },
+    });
+    const response = baseResponse(stream);
+
+    expect(await rejection(response.text())).toBe(failure);
+    // Calling close() again in a finally block must not re-throw the stored stream error.
+    await response.close();
+  });
+
+  test('close() after an external reader observed a stream error resolves cleanly', async () => {
+    const failure = new TransportFailureError('terminated');
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(failure);
+      },
+    });
+    const response = baseResponse(stream);
+    const reader = stream.getReader();
+    expect(await rejection(reader.read())).toBe(failure);
+    reader.releaseLock();
+
+    await response.close();
+  });
+
+  test('bytes() keeps read failure primary when close() also fails with a distinct error', async () => {
+    const readFailure = new TransportFailureError('socket reset');
+    const closeFailure = new Error('release exploded');
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(readFailure);
+      },
+    });
+    stream.cancel = () => Promise.reject(closeFailure);
+    const response = baseResponse(stream);
+
+    const caught = (await rejection(response.bytes())) as unknown as {
+      readonly name: string;
+      readonly error: unknown;
+      readonly suppressed: unknown;
+    };
+    expect(caught.name).toBe('SuppressedError');
+    expect(caught.error).toBe(readFailure);
+    expect(caught.suppressed).toBe(closeFailure);
   });
 });
 

@@ -194,13 +194,23 @@ export class SseStream implements AsyncIterable<SseEvent> {
   /**
    * SSE-29 / SSE-36: an error is already in flight, so it stays primary and the close error is suppressed —
    * and NOT also handed to `onReleaseFailure`, which is the clean-terminal path's channel.
+   *
+   * Matches `recovery/release.ts`'s identity guard: cancelling an already-errored stream rejects with the
+   * same stored error instance, which must not be reported as a second release failure or suppress the
+   * primary error under itself.
    */
   async #releaseWithInFlightError(primary: unknown): Promise<never> {
     this.#closed = true;
-    const releasePromise = (this.#closing ??= this.#resource.close());
+    const releasePromise = (this.#closing ??= this.#resource
+      .close()
+      .catch((closeError: unknown) => {
+        if (closeError === primary) return;
+        throw closeError;
+      }));
     try {
       await releasePromise;
     } catch (closeError: unknown) {
+      if (closeError === primary) throw primary;
       throw suppress(
         primary,
         closeError,
@@ -328,6 +338,7 @@ function closingBoth(source: BufferedSource, response: Response): SseResource {
         await response.close();
       } catch (responseFailure: unknown) {
         if (sourceFailed) {
+          if (responseFailure === sourceFailure) throw sourceFailure;
           throw suppress(
             sourceFailure,
             responseFailure,
