@@ -6,6 +6,8 @@ import type {ReadableStream as NodeReadableStream} from 'node:stream/web';
 import {
   CancellationError,
   composeSignal,
+  DexpaceError,
+  isRetryableStatus,
   Protocol,
   Response,
   shouldBypassProxy,
@@ -273,41 +275,110 @@ function toUndiciHeaders(
 }
 
 /**
- * undici's own codes for "this exchange was torn down from inside the client", as opposed to a
- * network failure. TRANSPORT-8 requires the two be told apart: a destroyed dispatcher is terminal
- * (nothing about retrying it can succeed — the client is gone), while a timeout on the same code
- * path stays retryable. Reached only after the caller-signal branch, so a caller abort and a
- * per-call timeout are already classified by then.
+ * Extracts the proxy's HTTP status code from undici's `ProxyAgent` CONNECT-tunnel rejection:
+ * `new RequestAbortedError(\`Proxy response (\${statusCode}) !== 200 when HTTP Tunneling\`)`
+ * (`lib/dispatcher/proxy-agent.js:172` in 6.29.2).
+ *
+ * Matched by shape rather than gated on `UND_ERR_ABORTED` alone so an upstream undici version that
+ * replaces `RequestAbortedError` with a dedicated proxy error still classifies identically.
  */
-const NATIVE_CANCEL_CODES: ReadonlySet<string> = new Set([
+const PROXY_CONNECT_REFUSAL = /^Proxy response \((\d{3})\) !== 200\b/u;
+
+function matchProxyStatus(value: unknown): number | undefined {
+  if (!(value instanceof Error)) return undefined;
+  const match = PROXY_CONNECT_REFUSAL.exec(value.message);
+  return match === null ? undefined : Number(match[1]);
+}
+
+function parseProxyConnectStatus(error: unknown): number | undefined {
+  const direct = matchProxyStatus(error);
+  if (direct !== undefined) return direct;
+  return error instanceof Error ? matchProxyStatus(error.cause) : undefined;
+}
+
+/**
+ * Maps a proxy `CONNECT` tunnel refusal onto the SDK's retryability boundary (TRANSPORT-20,
+ * RETRY-1/2). Transient statuses in CFG-35's shared retryable set (e.g. 502, 503, 504, 408, 429)
+ * surface as `TransportFailureError` (an `IoError`, so `retry/classify.ts` retries them). Terminal
+ * refusals outside that set (notably 407 Proxy Authentication Required, 403, 400, 501, 505)
+ * surface as `DexpaceError` outside the `IoError` tree so no retry budget is spent on bad proxy
+ * credentials or refused tunnel policies, while staying in the SDK error root and naming the
+ * status. Neither path interpolates proxy credentials (TRANSPORT-30, XCUT-19).
+ */
+function mapProxyConnectFailure(status: number, error: unknown): DexpaceError {
+  const message = `proxy refused CONNECT tunnel with HTTP ${String(status)}`;
+  return isRetryableStatus(status)
+    ? new TransportFailureError(message, {cause: error})
+    : new DexpaceError(message, {cause: error});
+}
+
+/**
+ * undici's codes that unconditionally mean the dispatcher itself was torn down.
+ *
+ * `UND_ERR_ABORTED` is deliberately absent here: undici 6.x overloads `RequestAbortedError` for
+ * conditions on a live dispatcher (including `ProxyAgent` CONNECT refusals), so `UND_ERR_ABORTED`
+ * only classifies as a client-internal cancellation when the dispatcher is actually destroyed or
+ * closed (TRANSPORT-8, XCUT-1).
+ */
+const DISPATCHER_TEARDOWN_CODES: ReadonlySet<string> = new Set([
   'UND_ERR_DESTROYED',
-  'UND_ERR_ABORTED',
   'UND_ERR_CLOSED',
 ]);
 
-function isNativeCancel(error: unknown): boolean {
+/**
+ * `DispatcherBase`'s public lifecycle getters, which undici's shipped `Dispatcher` and
+ * `ProxyAgent` types omit even though every concrete dispatcher exposes them.
+ */
+interface DispatcherLifecycle {
+  readonly destroyed?: unknown;
+  readonly closed?: unknown;
+}
+
+function isDispatcherTornDown(
+  dispatcher: Dispatcher,
+  ownedClosing: boolean,
+): boolean {
+  if (ownedClosing) return true;
+  const state = dispatcher as unknown as DispatcherLifecycle;
+  return state.destroyed === true || state.closed === true;
+}
+
+function isNativeCancel(error: unknown, dispatcherTornDown: boolean): boolean {
   const code = (error as {code?: unknown} | null | undefined)?.code;
-  return typeof code === 'string' && NATIVE_CANCEL_CODES.has(code);
+  if (typeof code !== 'string') return false;
+  if (DISPATCHER_TEARDOWN_CODES.has(code)) return true;
+  return code === 'UND_ERR_ABORTED' && dispatcherTornDown;
 }
 
 /**
  * Maps one dispatch failure onto the SDK's error vocabulary. Extracted from `#dispatch` so the
  * branches read as one classification table rather than as control flow wrapped around a call.
  *
- * Only the first two branches are this transport's own. The permanent-versus-retryable question the
- * third asks is `@dexpace/transport-shared`'s {@link toDispatchFailure}, because the two shipped
- * adapters answered it oppositely for the same condition until audit #67 / #82: `ftp://` is
+ * The first three branches are this transport's own: caller/timeout signal aborts, proxy `CONNECT`
+ * refusals (which undici 6.x reports as `UND_ERR_ABORTED` on a live dispatcher), and genuine
+ * dispatcher teardown. The permanent-versus-retryable question the fourth asks is
+ * `@dexpace/transport-shared`'s {@link toDispatchFailure}, because the two shipped adapters
+ * answered it oppositely for the same condition until audit #67 / #82: `ftp://` is
  * `UND_ERR_INVALID_ARG` here and a `fetch failed` with an `unknown scheme` cause over there, and
  * only this transport treated it as permanent. A shared table is what keeps that from recurring —
  * the same reason `abort-mapping.ts` exists.
  *
  * @param error - whatever the dispatch rejected with.
  * @param signal - the forked signal the dispatch was given.
+ * @param dispatcherTornDown - whether the dispatcher that handled this call is closed or destroyed.
  * @returns the error to throw; never returns normally without one.
  */
-function toDispatchError(error: unknown, signal: AbortSignal): Error {
+function toDispatchError(
+  error: unknown,
+  signal: AbortSignal,
+  dispatcherTornDown: boolean,
+): Error {
   if (signal.aborted) return abortToSdkError(signal, error);
-  if (isNativeCancel(error)) {
+  const proxyStatus = parseProxyConnectStatus(error);
+  if (proxyStatus !== undefined) {
+    return mapProxyConnectFailure(proxyStatus, error);
+  }
+  if (isNativeCancel(error, dispatcherTornDown)) {
     // TRANSPORT-8: terminal, never retryable -- the dispatcher this send was routed over no longer
     // exists, so a retry over it cannot succeed.
     return new CancellationError('undici dispatcher was destroyed', {
@@ -605,7 +676,11 @@ class UndiciTransport implements Transport {
     } catch (error) {
       // Read BEFORE the fork is pulled below, or every producer failure would look like a caller
       // abort and surface as a CancellationError.
-      const mapped = toDispatchError(error, context.fork.signal);
+      const tornDown = isDispatcherTornDown(
+        dispatcher,
+        this.#closing !== undefined && this.#dispatchers.owned.length > 0,
+      );
+      const mapped = toDispatchError(error, context.fork.signal, tornDown);
       await pump?.abandon(error);
       // TRANSPORT-9: when the producer lost the race, undici is still dispatching. Nothing awaits
       // it any more, so a response that arrives later would be dropped with its `BodyReadable`

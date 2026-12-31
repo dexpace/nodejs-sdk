@@ -23,15 +23,30 @@
 // HTTP-35 (a defaultTimeoutMs AbortSignal.timeout() cannot take is refused at the factory -- Node
 // throws RangeError for two of the values Bun accepts),
 // TRANSPORT-25 (the response body is a lazily-read stream and close releases it), TRANSPORT-29/SEAM-12
-// (concurrent sends), SEAM-16 (an abort after delivery must not close the delivered body).
+// (concurrent sends), SEAM-16 (an abort after delivery must not close the delivered body),
+// TRANSPORT-20/XCUT-1 (undici proxy CONNECT 502/503 are retryable transport failures naming the status,
+// 407 is terminal and never retried, and genuine dispatcher close still maps to CancellationError).
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
+import {connect as netConnect} from 'node:net';
 import {after, before, describe, it} from 'node:test';
 import {mkdtemp, rm, truncate, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {Headers, isIoError, Request, RequestOptions} from '@dexpace/core';
+import {
+  CancellationError,
+  createProxyOptions,
+  DexpaceError,
+  Headers,
+  IoError,
+  isIoError,
+  PipelineBuilder,
+  Request,
+  RequestOptions,
+  retryStep,
+  TransportFailureError,
+} from '@dexpace/core';
 import {fileBody} from '@dexpace/body-file';
 import {fetchTransport} from '@dexpace/transport-fetch';
 import {undiciTransport} from '@dexpace/transport-undici';
@@ -578,4 +593,187 @@ describe('the transport adapters on the Node runtime', () => {
       });
     });
   }
+
+  /** Pipes a CONNECT socket to its target host:port once established. */
+  function openTunnel(target, clientSocket, sockets) {
+    const [host, rawPort] = target.split(':');
+    const upstream = netConnect(Number(rawPort), host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    sockets.add(upstream);
+    upstream.on('close', () => sockets.delete(upstream));
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  }
+
+  /** Local HTTP CONNECT proxy for Node runtime proxy-refusal conformance checks. */
+  async function startConnectProxy(decide) {
+    let count = 0;
+    const sockets = new Set();
+    const proxyServer = createServer((_req, res) => {
+      res.writeHead(405);
+      res.end();
+    });
+    proxyServer.on('connect', (req, clientSocket) => {
+      count += 1;
+      sockets.add(clientSocket);
+      clientSocket.on('close', () => sockets.delete(clientSocket));
+      clientSocket.on('error', () => undefined);
+      const action = decide(count);
+      if (action === 'hold') return;
+      if (action === 'tunnel') {
+        openTunnel(req.url ?? '', clientSocket, sockets);
+        return;
+      }
+      clientSocket.end(
+        `HTTP/1.1 ${action} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      );
+    });
+    await new Promise(resolve => {
+      proxyServer.listen(0, '127.0.0.1', resolve);
+    });
+    return {
+      port: proxyServer.address().port,
+      connects: () => count,
+      async close() {
+        for (const s of sockets) s.destroy();
+        proxyServer.closeAllConnections();
+        await new Promise(resolve => {
+          proxyServer.close(resolve);
+        });
+      },
+    };
+  }
+
+  describe('transport-undici proxy CONNECT refusal on the Node runtime (TRANSPORT-20, XCUT-1)', () => {
+    it('classifies CONNECT 502 and 503 as retryable TransportFailureError and retries to recovery', async () => {
+      for (const status of [502, 503]) {
+        const proxy = await startConnectProxy(attempt =>
+          attempt === 1 ? status : 'tunnel',
+        );
+        const transport = undiciTransport({
+          proxy: createProxyOptions({
+            type: 'http',
+            host: '127.0.0.1',
+            port: proxy.port,
+          }),
+        });
+        try {
+          // Single-attempt direct transport failure names the status and is retryable.
+          const directProxy = await startConnectProxy(() => status);
+          const directTransport = undiciTransport({
+            proxy: createProxyOptions({
+              type: 'http',
+              host: '127.0.0.1',
+              port: directProxy.port,
+            }),
+          });
+          try {
+            await assert.rejects(
+              directTransport.send(
+                Request.newBuilder().url('http://example.invalid/item').build(),
+              ),
+              error => {
+                assert.ok(error instanceof TransportFailureError);
+                assert.ok(error instanceof IoError);
+                assert.equal(error instanceof CancellationError, false);
+                assert.ok(
+                  error.message.includes(String(status)),
+                  error.message,
+                );
+                return true;
+              },
+            );
+          } finally {
+            await directTransport.close();
+            await directProxy.close();
+          }
+
+          // Retry step retries the transient proxy refusal and succeeds once tunnel opens.
+          const runtime = new PipelineBuilder(transport)
+            .append(
+              retryStep({
+                settings: {maxAttempts: 3, initialDelayMs: 1, maxDelayMs: 1},
+              }),
+            )
+            .build();
+          const response = await runtime.send(
+            Request.newBuilder().url(`${origin}/echo`).build(),
+          );
+          assert.equal(response.status.code, 200);
+          assert.equal(proxy.connects(), 2);
+          await response.close();
+        } finally {
+          await transport.close();
+          await proxy.close();
+        }
+      }
+    });
+
+    it('classifies CONNECT 407 as non-retryable DexpaceError naming 407 and never retries it', async () => {
+      const proxy = await startConnectProxy(() => 407);
+      const transport = undiciTransport({
+        proxy: createProxyOptions({
+          type: 'http',
+          host: '127.0.0.1',
+          port: proxy.port,
+        }),
+      });
+      const runtime = new PipelineBuilder(transport)
+        .append(
+          retryStep({
+            settings: {maxAttempts: 3, initialDelayMs: 1, maxDelayMs: 1},
+          }),
+        )
+        .build();
+      try {
+        await assert.rejects(
+          runtime.send(
+            Request.newBuilder().url('http://example.invalid/item').build(),
+          ),
+          error => {
+            assert.ok(error instanceof DexpaceError);
+            assert.equal(error instanceof CancellationError, false);
+            assert.equal(error instanceof IoError, false);
+            assert.equal(isIoError(error), false);
+            assert.ok(error.message.includes('407'), error.message);
+            return true;
+          },
+        );
+        assert.equal(proxy.connects(), 1);
+      } finally {
+        await transport.close();
+        await proxy.close();
+      }
+    });
+
+    it('still maps genuine transport.close() mid-CONNECT to CancellationError', async () => {
+      const proxy = await startConnectProxy(() => 'hold');
+      const transport = undiciTransport({
+        proxy: createProxyOptions({
+          type: 'http',
+          host: '127.0.0.1',
+          port: proxy.port,
+        }),
+      });
+      try {
+        const rejection = assert.rejects(
+          transport.send(
+            Request.newBuilder().url('http://example.invalid/slow').build(),
+          ),
+          error => {
+            assert.ok(error instanceof CancellationError);
+            return true;
+          },
+        );
+        await new Promise(resolve => setTimeout(resolve, 25));
+        await transport.close();
+        await rejection;
+      } finally {
+        await proxy.close();
+      }
+    });
+  });
 });
