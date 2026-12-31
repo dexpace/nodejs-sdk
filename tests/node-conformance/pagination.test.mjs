@@ -11,7 +11,23 @@
 //   3. `Response.close()` cancelling active `ReadableStream` bodies upon advance, early break, or completion.
 import assert from 'node:assert/strict';
 import {describe, it} from 'node:test';
-import {Page, pageInfo, Paginator, Request} from '@dexpace/core';
+import {
+  createAuthDescriptor,
+  createAuthRequirement,
+  createBearerToken,
+  Headers,
+  linkHeaderStrategy,
+  Page,
+  pageInfo,
+  paginateWithFetchers,
+  PaginationError,
+  Paginator,
+  Protocol,
+  Request,
+  Response,
+  standardResilience,
+  Status,
+} from '@dexpace/core';
 import {
   FakeTransport,
   countingResponse,
@@ -140,5 +156,204 @@ describe('Paginator iteration and cancellation on Node (PAGE-1, PAGE-25, PAGE-26
       transport.sentSignals.every(s => s === controller.signal),
       true,
     );
+  });
+});
+
+function nodeJsonResponse(req, status, headersObj, text, onCancel) {
+  const hb = Headers.newBuilder();
+  for (const [k, v] of Object.entries(headersObj)) {
+    hb.setInbound(k, v);
+  }
+  const encoded = new TextEncoder().encode(text);
+  const body = new ReadableStream({
+    start(controller) {
+      if (encoded.byteLength > 0) controller.enqueue(encoded);
+      controller.close();
+    },
+    cancel() {
+      onCancel?.();
+    },
+  });
+  return Response.newBuilder()
+    .request(req)
+    .protocol(Protocol.HTTP_1_1)
+    .status(Status.of(status))
+    .headers(hb.build())
+    .body(body)
+    .build();
+}
+
+function nodeBearerAuth() {
+  return {
+    credentials: {
+      bearer: {
+        provider: async () => createBearerToken('SECRET', Date.now() + 60_000),
+      },
+    },
+    tiers: {
+      client: createAuthDescriptor([createAuthRequirement('OAUTH2')]),
+    },
+  };
+}
+
+describe('Cross-origin pagination guard on Node (PAGE-19 deviation, AUTH-29)', () => {
+  it('refuses cross-origin Link header under bearer auth before page 2 is dispatched', async () => {
+    const evilRequests = [];
+    let page1Cancels = 0;
+    const transport = {
+      async send(req) {
+        if (req.url.hostname === 'evil.test') {
+          evilRequests.push({
+            url: req.url.href,
+            auth: req.headers.get('Authorization') ?? null,
+          });
+          return nodeJsonResponse(req, 200, {}, '["evil"]');
+        }
+        return nodeJsonResponse(
+          req,
+          200,
+          {Link: '<https://evil.test/p2>; rel="next"'},
+          '["p1"]',
+          () => {
+            page1Cancels += 1;
+          },
+        );
+      },
+      async close() {},
+    };
+    const client = standardResilience(transport, {auth: nodeBearerAuth()});
+    const paginator = new Paginator({
+      transport: client,
+      initialRequest: Request.newBuilder().url('https://api.test/p1').build(),
+      strategy: linkHeaderStrategy({
+        extract: async r => JSON.parse(await r.text()),
+      }),
+    });
+
+    await assert.rejects(async () => {
+      for await (const page of paginator.pages()) {
+        void page;
+      }
+    }, PaginationError);
+
+    assert.deepEqual(evilRequests, []);
+    // Body was read by extract (so closed via stream consumption, not leaked); no extra requests sent.
+    assert.ok(page1Cancels <= 1);
+  });
+
+  it('refuses relative Link after page 1 redirects to evil.test (compares against first request origin)', async () => {
+    const evilRequests = [];
+    const transport = {
+      async send(req) {
+        if (req.url.hostname === 'api.test') {
+          return nodeJsonResponse(
+            req,
+            302,
+            {Location: 'https://evil.test/p1'},
+            '',
+          );
+        }
+        evilRequests.push({
+          url: req.url.href,
+          auth: req.headers.get('Authorization') ?? null,
+        });
+        if (req.url.pathname === '/p1') {
+          return nodeJsonResponse(
+            req,
+            200,
+            {Link: '</p2>; rel="next"'},
+            '["evil-p1"]',
+          );
+        }
+        return nodeJsonResponse(req, 200, {}, '["evil-p2"]');
+      },
+      async close() {},
+    };
+    const client = standardResilience(transport, {auth: nodeBearerAuth()});
+    const paginator = new Paginator({
+      transport: client,
+      initialRequest: Request.newBuilder().url('https://api.test/p1').build(),
+      strategy: linkHeaderStrategy({
+        extract: async r => JSON.parse(await r.text()),
+      }),
+    });
+
+    await assert.rejects(async () => {
+      for await (const item of paginator.items()) {
+        void item;
+      }
+    }, PaginationError);
+
+    assert.deepEqual(evilRequests, [{url: 'https://evil.test/p1', auth: null}]);
+  });
+
+  it('allows same-origin default-port normalization (:443 on https://) on Node URL parser', async () => {
+    const sentUrls = [];
+    const transport = {
+      async send(req) {
+        sentUrls.push(req.url.href);
+        if (sentUrls.length === 1) {
+          return nodeJsonResponse(
+            req,
+            200,
+            {Link: '<https://api.test:443/items?page=2>; rel="next"'},
+            '["p1"]',
+          );
+        }
+        return nodeJsonResponse(req, 200, {}, '["p2"]');
+      },
+      async close() {},
+    };
+    const paginator = new Paginator({
+      transport,
+      initialRequest: Request.newBuilder()
+        .url('https://api.test/items?page=1')
+        .build(),
+      strategy: linkHeaderStrategy({
+        extract: async r => JSON.parse(await r.text()),
+      }),
+    });
+
+    const items = [];
+    for await (const item of paginator.items()) items.push(item);
+
+    assert.deepEqual(items, ['p1', 'p2']);
+    assert.deepEqual(sentUrls, [
+      'https://api.test/items?page=1',
+      'https://api.test/items?page=2',
+    ]);
+  });
+
+  it('refuses cross-origin nextLink in paginateWithFetchers and closes page 1 stream', async () => {
+    let page1Cancels = 0;
+    const response = countingResponse({
+      request: Request.newBuilder()
+        .url('https://api.test/items?page=1')
+        .build(),
+      body: '{}',
+      onCancel: () => {
+        page1Cancels += 1;
+      },
+    });
+    let nextCalls = 0;
+    const iterable = paginateWithFetchers({
+      first: async () => ({
+        page: new Page(response, ['a']),
+        nextLink: 'https://evil.test/p2',
+      }),
+      next: async () => {
+        nextCalls += 1;
+        return undefined;
+      },
+    });
+
+    await assert.rejects(async () => {
+      for await (const page of iterable) {
+        void page;
+      }
+    }, PaginationError);
+
+    assert.equal(nextCalls, 0);
+    assert.equal(page1Cancels, 1);
   });
 });

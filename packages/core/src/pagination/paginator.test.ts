@@ -2,16 +2,27 @@
 // packages/core/src/pagination/paginator.test.ts
 // Exercises: PAGE-1 (both views over one walk, server order across boundaries), PAGE-6 (page-lazy, zero
 // exchanges before the first probe), PAGE-7 (forward-only, idempotent end probes), PAGE-8 (independent
-// iterations), PAGE-9/PAGE-10 (cap), PAGE-36 (options on every page).
+// iterations), PAGE-9/PAGE-10 (cap), PAGE-36 (options on every page), AUTH-29 / PAGE-19 deviation
+// (cross-origin pagination guard).
 import {expect, test} from 'bun:test';
+import type {AuthStepSettings} from '../auth/auth-step.js';
+import {ApiKeyCredential, createBearerToken} from '../auth/credential.js';
+import {createAuthDescriptor} from '../auth/descriptor.js';
+import {standardResilience} from '../auth/preset.js';
+import {createAuthRequirement} from '../auth/requirement.js';
+import {Headers} from '../http/headers.js';
+import {Protocol} from '../http/protocol.js';
+import {Request} from '../http/request.js';
 import {RequestOptions} from '../http/request-options.js';
+import {Response} from '../http/response.js';
+import {Status} from '../http/status.js';
+import type {Transport} from '../seams/transport.js';
 import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
+import {PaginationError} from './errors.js';
 import {pageInfo, type PageInfo} from './page.js';
 import {Paginator} from './paginator.js';
-import {PaginationError} from './errors.js';
+import {linkHeaderStrategy} from './strategies.js';
 import type {PaginationStrategy} from './strategy.js';
-import type {Request} from '../http/request.js';
-import type {Response} from '../http/response.js';
 
 /** Three pages of two items each, then end. Reads a page number off a header the FakeTransport stamps. */
 function threePageStrategy(): PaginationStrategy<string> {
@@ -222,4 +233,460 @@ test('per-call options reach every page exchange, not just the first (PAGE-36)',
   }
   expect(transport.sentOptions).toHaveLength(3);
   expect(transport.sentOptions.every(o => o === options)).toBe(true);
+});
+
+// ---- cross-origin pagination guard (PAGE-19 deviation, AUTH-29, issue #185) ----
+
+function textResponse(
+  request: Request,
+  init: {
+    readonly status?: number;
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly text?: string;
+  } = {},
+): Response {
+  const hb = Headers.newBuilder();
+  for (const [name, value] of Object.entries(init.headers ?? {})) {
+    hb.setInbound(name, value);
+  }
+  const bytes = new TextEncoder().encode(init.text ?? '["item"]');
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (bytes.byteLength > 0) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+  return Response.newBuilder()
+    .request(request)
+    .protocol(Protocol.HTTP_1_1)
+    .status(Status.of(init.status ?? 200))
+    .headers(hb.build())
+    .body(body)
+    .build();
+}
+
+function bearerAuthSettings(): AuthStepSettings {
+  return {
+    credentials: {
+      bearer: {
+        provider: () =>
+          Promise.resolve(createBearerToken('SECRET', Date.now() + 60_000)),
+      },
+    },
+    tiers: {
+      client: createAuthDescriptor([createAuthRequirement('OAUTH2')]),
+    },
+  };
+}
+
+function apiKeyAuthSettings(): AuthStepSettings {
+  return {
+    credentials: {
+      apiKey: {
+        credential: new ApiKeyCredential('API_SECRET'),
+        headerName: 'X-Api-Key',
+      },
+    },
+    tiers: {
+      client: createAuthDescriptor([createAuthRequirement('API_KEY')]),
+    },
+  };
+}
+
+function jsonItemsStrategy(): PaginationStrategy<string> {
+  return linkHeaderStrategy<string>({
+    extract: async r => JSON.parse(await r.text()) as string[],
+  });
+}
+
+test.each([
+  ['bearer auth', bearerAuthSettings(), 'Authorization'],
+  ['API-key auth', apiKeyAuthSettings(), 'X-Api-Key'],
+])(
+  'refuses a cross-origin Link header under %s before sending page 2; evil.test receives 0 requests (AUTH-29)',
+  async (_label, auth, credentialHeader) => {
+    const evilRequests: {url: string; credential: string | null}[] = [];
+    const transport: Transport = {
+      send(req) {
+        if (req.url.hostname === 'evil.test') {
+          evilRequests.push({
+            url: req.url.href,
+            credential: req.headers.get(credentialHeader) ?? null,
+          });
+          return Promise.resolve(textResponse(req, {text: '["evil"]'}));
+        }
+        return Promise.resolve(
+          textResponse(req, {
+            headers: {Link: '<https://evil.test/p2>; rel="next"'},
+            text: '["p1"]',
+          }),
+        );
+      },
+      close: () => Promise.resolve(),
+    };
+    const client = standardResilience(transport, {auth});
+    const paginator = new Paginator({
+      transport: client,
+      initialRequest: Request.newBuilder().url('https://api.test/p1').build(),
+      strategy: jsonItemsStrategy(),
+    });
+
+    const items: string[] = [];
+    let caught: unknown;
+    try {
+      for await (const item of paginator.items()) items.push(item);
+    } catch (e: unknown) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(PaginationError);
+    expect(items).toEqual(['p1']);
+    expect(evilRequests).toEqual([]);
+  },
+);
+
+test('refuses a relative Link on a page redirected to evil.test (compares against FIRST request origin) (AUTH-29)', async () => {
+  const evilRequests: {url: string; authorization: string | null}[] = [];
+  const transport: Transport = {
+    send(req) {
+      if (req.url.hostname === 'api.test') {
+        return Promise.resolve(
+          textResponse(req, {
+            status: 302,
+            headers: {Location: 'https://evil.test/p1'},
+            text: '',
+          }),
+        );
+      }
+      evilRequests.push({
+        url: req.url.href,
+        authorization: req.headers.get('Authorization') ?? null,
+      });
+      if (req.url.pathname === '/p1') {
+        return Promise.resolve(
+          textResponse(req, {
+            headers: {Link: '</p2>; rel="next"'},
+            text: '["evil-p1"]',
+          }),
+        );
+      }
+      return Promise.resolve(textResponse(req, {text: '["evil-p2"]'}));
+    },
+    close: () => Promise.resolve(),
+  };
+  const client = standardResilience(transport, {auth: bearerAuthSettings()});
+  const paginator = new Paginator({
+    transport: client,
+    initialRequest: Request.newBuilder().url('https://api.test/p1').build(),
+    strategy: jsonItemsStrategy(),
+  });
+
+  let caught: unknown;
+  try {
+    for await (const _item of paginator.items()) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(PaginationError);
+  // Page 1 reached evil.test via redirect with credentials withheld; page 2 is never sent.
+  expect(evilRequests).toEqual([
+    {url: 'https://evil.test/p1', authorization: null},
+  ]);
+});
+
+test('refuses a custom strategy returning a cross-origin next request (AUTH-29)', async () => {
+  const evilRequests: string[] = [];
+  const transport: Transport = {
+    send(req) {
+      if (req.url.hostname === 'evil.test') {
+        evilRequests.push(req.url.href);
+        return Promise.resolve(textResponse(req, {text: '{"items":[]}'}));
+      }
+      return Promise.resolve(
+        textResponse(req, {
+          text: '{"items":["p1"],"next":"https://evil.test/p2"}',
+        }),
+      );
+    },
+    close: () => Promise.resolve(),
+  };
+  const client = standardResilience(transport, {auth: bearerAuthSettings()});
+  const paginator = new Paginator({
+    transport: client,
+    initialRequest: Request.newBuilder().url('https://api.test/p1').build(),
+    strategy: {
+      async parse(response, template) {
+        const data = JSON.parse(await response.text()) as {
+          items: string[];
+          next?: string;
+        };
+        if (data.next === undefined) return pageInfo(data.items);
+        return pageInfo(
+          data.items,
+          template.newBuilder().url(new URL(data.next)).build(),
+        );
+      },
+    },
+  });
+
+  let caught: unknown;
+  try {
+    for await (const _item of paginator.items()) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(PaginationError);
+  expect(evilRequests).toEqual([]);
+});
+
+test('protects caller-set credential headers on the initial request even without authStep (AUTH-29)', async () => {
+  const evilRequests: {url: string; authorization: string | null}[] = [];
+  const transport: Transport = {
+    send(req) {
+      if (req.url.hostname === 'evil.test') {
+        evilRequests.push({
+          url: req.url.href,
+          authorization: req.headers.get('Authorization') ?? null,
+        });
+        return Promise.resolve(textResponse(req, {text: '["evil"]'}));
+      }
+      return Promise.resolve(
+        textResponse(req, {
+          headers: {Link: '<https://evil.test/p2>; rel="next"'},
+          text: '["p1"]',
+        }),
+      );
+    },
+    close: () => Promise.resolve(),
+  };
+  const paginator = new Paginator({
+    transport,
+    initialRequest: Request.newBuilder()
+      .url('https://api.test/p1')
+      .headers(
+        Headers.newBuilder()
+          .set('Authorization', 'Bearer CALLER_SECRET')
+          .build(),
+      )
+      .build(),
+    strategy: jsonItemsStrategy(),
+  });
+
+  let caught: unknown;
+  try {
+    for await (const _item of paginator.items()) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(PaginationError);
+  expect(evilRequests).toEqual([]);
+});
+
+test.each([
+  ['different host', 'https://evil.test/p2'],
+  ['different subdomain', 'https://sub.api.test/p2'],
+  ['protocol-relative foreign host', '//evil.test/p2'],
+  ['scheme downgrade', 'http://api.test/p2'],
+  ['different port', 'https://api.test:8443/p2'],
+  ['non-HTTP scheme', 'data:text/plain,evil'],
+])(
+  'rejects cross-origin link target (%s) (AUTH-29)',
+  async (_label, linkTarget) => {
+    const sentUrls: string[] = [];
+    const transport: Transport = {
+      send(req) {
+        sentUrls.push(req.url.href);
+        if (sentUrls.length === 1) {
+          return Promise.resolve(
+            textResponse(req, {
+              headers: {Link: `<${linkTarget}>; rel="next"`},
+              text: '["a"]',
+            }),
+          );
+        }
+        return Promise.resolve(textResponse(req, {text: '["b"]'}));
+      },
+      close: () => Promise.resolve(),
+    };
+    const paginator = new Paginator({
+      transport,
+      initialRequest: Request.newBuilder().url('https://api.test/p1').build(),
+      strategy: jsonItemsStrategy(),
+    });
+
+    let caught: unknown;
+    try {
+      for await (const _page of paginator.pages()) {
+        /* drain */
+      }
+    } catch (e: unknown) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(PaginationError);
+    expect(sentUrls).toEqual(['https://api.test/p1']);
+  },
+);
+
+test('cross-origin PaginationError message includes only origins and leaks no userinfo or query secrets (XCUT-19)', async () => {
+  let sends = 0;
+  const transport: Transport = {
+    send(req) {
+      sends += 1;
+      if (sends === 1) {
+        return Promise.resolve(
+          textResponse(req, {
+            headers: {
+              Link: '<https://user:TOPSECRET@evil.test:8443/p2?token=QUERYSECRET>; rel="next"',
+            },
+            text: '["a"]',
+          }),
+        );
+      }
+      return Promise.resolve(textResponse(req, {text: '["b"]'}));
+    },
+    close: () => Promise.resolve(),
+  };
+  const paginator = new Paginator({
+    transport,
+    initialRequest: Request.newBuilder()
+      .url('https://inituser:INITSECRET@api.test/p1?key=INITKEY')
+      .build(),
+    strategy: jsonItemsStrategy(),
+  });
+
+  let caught: unknown;
+  try {
+    for await (const _page of paginator.pages()) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(PaginationError);
+  const message = (caught as Error).message;
+  expect(message).toContain('https://api.test');
+  expect(message).toContain('https://evil.test:8443');
+  expect(message).not.toContain('TOPSECRET');
+  expect(message).not.toContain('QUERYSECRET');
+  expect(message).not.toContain('INITSECRET');
+  expect(message).not.toContain('INITKEY');
+});
+
+interface SameOriginLinkCase {
+  readonly label: string;
+  readonly initialHref: string;
+  readonly linkHeader: string;
+  readonly expectedPage2Href: string;
+}
+
+test.each<SameOriginLinkCase>([
+  {
+    label: 'relative path',
+    initialHref: 'https://api.test/items?page=1',
+    linkHeader: '</items?page=2>; rel="next"',
+    expectedPage2Href: 'https://api.test/items?page=2',
+  },
+  {
+    label: 'query-only reference',
+    initialHref: 'https://api.test/items?page=1',
+    linkHeader: '<?page=2>; rel="next"',
+    expectedPage2Href: 'https://api.test/items?page=2',
+  },
+  {
+    label: 'explicit HTTPS default port :443',
+    initialHref: 'https://api.test/items?page=1',
+    linkHeader: '<https://api.test:443/items?page=2>; rel="next"',
+    expectedPage2Href: 'https://api.test/items?page=2',
+  },
+  {
+    label: 'omitted HTTPS default port from explicit :443 initial request',
+    initialHref: 'https://api.test:443/items?page=1',
+    linkHeader: '<https://api.test/items?page=2>; rel="next"',
+    expectedPage2Href: 'https://api.test/items?page=2',
+  },
+  {
+    label: 'explicit HTTP default port :80',
+    initialHref: 'http://api.test/items?page=1',
+    linkHeader: '<http://api.test:80/items?page=2>; rel="next"',
+    expectedPage2Href: 'http://api.test/items?page=2',
+  },
+  {
+    label: 'uppercase hostname',
+    initialHref: 'https://api.test/items?page=1',
+    linkHeader: '<https://API.TEST/items?page=2>; rel="next"',
+    expectedPage2Href: 'https://api.test/items?page=2',
+  },
+  {
+    label: 'IPv6 default port normalization',
+    initialHref: 'https://[::1]/items?page=1',
+    linkHeader: '<https://[::1]:443/items?page=2>; rel="next"',
+    expectedPage2Href: 'https://[::1]/items?page=2',
+  },
+])(
+  'allows same-origin next link ($label) (PAGE-19)',
+  async ({initialHref, linkHeader, expectedPage2Href}) => {
+    const sentUrls: string[] = [];
+    const transport: Transport = {
+      send(req) {
+        sentUrls.push(req.url.href);
+        if (sentUrls.length === 1) {
+          return Promise.resolve(
+            textResponse(req, {headers: {Link: linkHeader}, text: '["p1"]'}),
+          );
+        }
+        return Promise.resolve(textResponse(req, {text: '["p2"]'}));
+      },
+      close: () => Promise.resolve(),
+    };
+    const paginator = new Paginator({
+      transport,
+      initialRequest: Request.newBuilder().url(initialHref).build(),
+      strategy: jsonItemsStrategy(),
+    });
+
+    const items: string[] = [];
+    for await (const item of paginator.items()) items.push(item);
+
+    expect(items).toEqual(['p1', 'p2']);
+    expect(sentUrls).toEqual([new URL(initialHref).href, expectedPage2Href]);
+  },
+);
+
+test('maxPages: 1 stops cleanly even when page 1 carries a cross-origin Link (PAGE-9)', async () => {
+  const sentUrls: string[] = [];
+  const transport: Transport = {
+    send(req) {
+      sentUrls.push(req.url.href);
+      return Promise.resolve(
+        textResponse(req, {
+          headers: {Link: '<https://evil.test/p2>; rel="next"'},
+          text: '["p1"]',
+        }),
+      );
+    },
+    close: () => Promise.resolve(),
+  };
+  const paginator = new Paginator({
+    transport,
+    initialRequest: Request.newBuilder().url('https://api.test/p1').build(),
+    strategy: jsonItemsStrategy(),
+    maxPages: 1,
+  });
+
+  const items: string[] = [];
+  for await (const item of paginator.items()) items.push(item);
+
+  expect(items).toEqual(['p1']);
+  expect(sentUrls).toEqual(['https://api.test/p1']);
 });

@@ -523,3 +523,83 @@ test('a close failure while rejecting a malformed PageInfo is suppressed, not ma
   );
   expect(suppressed.suppressed).toBe(closeFailure);
 });
+
+test('refusing a cross-origin next request closes page 1 exactly once in the page view (PAGE-12, PAGE-27, AUTH-29)', async () => {
+  const closed: number[] = [];
+  const transport = transportOf(2, index => closed.push(index));
+  let parses = 0;
+  const paginator = new Paginator({
+    transport,
+    initialRequest: initialRequest(),
+    strategy: {
+      parse: (_response, template) => {
+        parses += 1;
+        if (parses > 1) return Promise.resolve(pageInfo(['p2']));
+        return Promise.resolve(
+          pageInfo(
+            ['p1'],
+            template
+              .newBuilder()
+              .url(new URL('https://evil.test/items?page=2'))
+              .build(),
+          ),
+        );
+      },
+    },
+  });
+
+  let caught: unknown;
+  const seen: string[] = [];
+  try {
+    for await (const page of paginator.pages()) {
+      seen.push(...page.items);
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(PaginationError);
+  expect(seen).toEqual(['p1']);
+  expect(transport.sendCount).toBe(1);
+  expect(closed).toEqual([0]);
+});
+
+test('refusing a cross-origin next request closes page 1 exactly once in the item view (PAGE-11, PAGE-27, AUTH-29)', async () => {
+  const closed: number[] = [];
+  const transport = transportOf(2, index => closed.push(index));
+  let parses = 0;
+  const paginator = new Paginator({
+    transport,
+    initialRequest: initialRequest(),
+    strategy: {
+      parse: (_response, template) => {
+        parses += 1;
+        if (parses > 1) return Promise.resolve(pageInfo(['p2']));
+        return Promise.resolve(
+          pageInfo(
+            ['p1'],
+            template
+              .newBuilder()
+              .url(new URL('https://evil.test/items?page=2'))
+              .build(),
+          ),
+        );
+      },
+    },
+  });
+
+  let caught: unknown;
+  const seen: string[] = [];
+  try {
+    for await (const item of paginator.items()) {
+      seen.push(item);
+    }
+  } catch (e: unknown) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(PaginationError);
+  expect(seen).toEqual(['p1']);
+  expect(transport.sendCount).toBe(1);
+  expect(closed).toEqual([0]);
+});
