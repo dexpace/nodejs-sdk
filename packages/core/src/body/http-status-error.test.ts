@@ -178,7 +178,7 @@ describe('HttpStatusError (HTTP-52/BODY-30)', () => {
     expect(new TextDecoder().decode(chunksAgain[0])).toBe('not found');
   });
 
-  test('drops bytes beyond the 1 MiB cap but still drains and closes the connection', async () => {
+  test('drops bytes beyond the 1 MiB cap and closes the connection', async () => {
     const big = new Uint8Array(2 * 1024 * 1024).fill(65);
     const error = await toHttpError(responseWith(500, readableOf(big)));
     expect(error?.body()?.contentLength).toBe(1024 * 1024);
@@ -254,5 +254,92 @@ describe('preview charset resolution (HTTP-42, BODY-33)', () => {
     );
     expect(error?.body()?.mediaType).toBeUndefined();
     expect(error?.preview()).toBe('\u0001'); // still previews, charset resolution falls back
+  });
+});
+
+describe('toHttpError stops reading at the 1 MiB cap and cancels the body (#118, HTTP-52/BODY-30/RECOV-16)', () => {
+  const CHUNK_SIZE = 64 * 1024;
+
+  test('stops pulling once 1 MiB is buffered and cancels a 20 MiB stream instead of draining it', async () => {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksPulled >= 320) {
+          controller.close();
+          return;
+        }
+        chunksPulled += 1;
+        controller.enqueue(new Uint8Array(CHUNK_SIZE).fill(65));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const error = await toHttpError(responseWith(500, stream));
+
+    expect(error?.body()?.contentLength).toBe(1024 * 1024);
+    expect(cancelled).toBe(true);
+    // 16 chunks fill 1 MiB; highWaterMark: 1 may pre-pull at most 1 extra chunk before cancel().
+    expect(chunksPulled).toBeLessThanOrEqual(17);
+  });
+
+  test('resolves promptly and cancels an endless stream that stalls after 1 MiB', async () => {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled <= 16) {
+          controller.enqueue(new Uint8Array(CHUNK_SIZE).fill(66));
+        }
+        // Never closes or enqueues again after 1 MiB, modelling a slow or endless peer.
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const settled = await Promise.race([
+      toHttpError(responseWith(500, stream)).then(error => ({
+        kind: 'done' as const,
+        error,
+      })),
+      new Promise<{kind: 'timeout'}>(resolve => {
+        setTimeout(() => {
+          resolve({kind: 'timeout'});
+        }, 500).unref();
+      }),
+    ]);
+
+    expect(settled.kind).toBe('done');
+    if (settled.kind !== 'done') return;
+    expect(settled.error?.body()?.contentLength).toBe(1024 * 1024);
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe('toHttpError read failure and release suppression (RECOV-12)', () => {
+  test('keeps a mid-read error primary without suppressing it under itself when release also fails', async () => {
+    const {IoError} = await import('../io/errors.js');
+    const body = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new IoError('socket died mid-drain');
+      },
+      cancel() {
+        throw new IoError('cancel failed too');
+      },
+    });
+    let caught: unknown;
+    try {
+      await toHttpError(responseWith(503, body));
+    } catch (error: unknown) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(IoError);
+    expect((caught as Error).message).toBe('socket died mid-drain');
+    expect((caught as Error).name).not.toBe('SuppressedError');
   });
 });

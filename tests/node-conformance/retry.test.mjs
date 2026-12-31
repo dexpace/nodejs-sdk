@@ -16,9 +16,9 @@
 //      rides in a side table. So the assertion moved with it, from "the wrapper has the same shape on
 //      either runtime" to "neither runtime produces a wrapper", which is the stronger claim and the
 //      one a reintroduced `suppress()` would break differently on Node 20 than on Node 24.
-//   3. RETRY-35/RECOV-16's "release the discarded response" rides on Web Streams: a retired response is
-//      drained to EOF by `toHttpError()`, an abandoned one is cancelled by `Response.close()`. Node's
-//      `cancel()`/`pull()` timing is an independent implementation of Bun's.
+//   3. RETRY-35's "release the discarded response" rides on Web Streams: a discarded response is
+//      closed unread by `Response.close()`, cancelling its body stream before the backoff wait.
+//      Node's `cancel()` timing is an independent implementation of Bun's.
 //   4. The inter-attempt wait itself is `defaultClock.sleep` (CFG-17), the one place the retry path
 //      touches a real `setTimeout` and a real `AbortSignal` listener. The unit suite injects a fake
 //      clock -- deliberately, so it stays deterministic -- which means the real timer/abort race is
@@ -27,15 +27,21 @@
 // The engine itself is `@internal` with no public subpath in `exports`, so it is reached by direct
 // `dist/` file path, per this suite's import rule.
 import assert from 'node:assert/strict';
-import {describe, it} from 'node:test';
+import {createServer} from 'node:http';
+import {after, before, describe, it} from 'node:test';
 import {
   CancellationError,
   Protocol,
   Request,
+  RequestOptions,
   Response,
   retryAttempts,
+  standardResilience,
   Status,
+  toHttpError,
 } from '@dexpace/core';
+import {fetchTransport} from '@dexpace/transport-fetch';
+import {undiciTransport} from '@dexpace/transport-undici';
 import {
   isRetryableFailure,
   RETRYABLE_STATUSES,
@@ -158,7 +164,7 @@ describe('the retry engine on the declared Node floor', () => {
     assert.equal(priors[0], first);
   });
 
-  it('releases a discarded response through the drain route, over Node Web Streams (RETRY-35)', async () => {
+  it('releases a discarded response unread via cancel, over Node Web Streams (RETRY-35)', async () => {
     const discarded = countingResponse(503);
     const kept = countingResponse(200);
     const dispatch = scriptedDispatch([
@@ -236,4 +242,189 @@ describe('the retry engine on the declared Node floor', () => {
     // `SuppressedError` and the assertion below was false.
     assert.ok(outcome.error instanceof CancellationError);
   });
+});
+
+describe('slow or endless error bodies over real transports on Node (#118, RETRY-35, HTTP-52)', () => {
+  let server;
+  let origin;
+  const activeTimers = new Set();
+  const routeHits = new Map();
+
+  function trackInterval(fn, ms) {
+    const id = setInterval(fn, ms);
+    id.unref();
+    activeTimers.add(id);
+    return id;
+  }
+
+  function clearTracked(id) {
+    clearInterval(id);
+    activeTimers.delete(id);
+  }
+
+  function trickle503(res) {
+    res.writeHead(503, {'content-type': 'text/plain'});
+    res.flushHeaders();
+    const id = trackInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearTracked(id);
+        return;
+      }
+      res.write('x');
+    }, 100);
+    res.on('close', () => clearTracked(id));
+  }
+
+  before(async () => {
+    server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const key = `${url.pathname}${url.search}`;
+      const hit = (routeHits.get(key) ?? 0) + 1;
+      routeHits.set(key, hit);
+
+      if (url.pathname === '/trickle-then-ok') {
+        if (hit === 1) {
+          trickle503(res);
+          return;
+        }
+        res.writeHead(200, {'content-type': 'text/plain'});
+        res.end('recovered');
+        return;
+      }
+
+      if (url.pathname === '/always-trickle') {
+        trickle503(res);
+        return;
+      }
+
+      if (url.pathname === '/endless-500') {
+        res.writeHead(500, {'content-type': 'application/octet-stream'});
+        const chunk = Buffer.alloc(64 * 1024, 65);
+        const id = trackInterval(() => {
+          if (res.writableEnded || res.destroyed) {
+            clearTracked(id);
+            return;
+          }
+          res.write(chunk);
+        }, 1);
+        res.on('close', () => clearTracked(id));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const {port} = server.address();
+    origin = `http://127.0.0.1:${port}`;
+  });
+
+  after(async () => {
+    for (const id of activeTimers) clearInterval(id);
+    activeTimers.clear();
+    server.closeAllConnections?.();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  for (const [label, createTransport] of [
+    ['fetch', () => fetchTransport()],
+    ['undici', () => undiciTransport()],
+  ]) {
+    it(`${label}: retries past a trickling 503 and returns the subsequent 200 within timeoutMs/totalTimeoutMs`, async () => {
+      const transport = createTransport();
+      const runtime = standardResilience(transport, {
+        retry: {
+          settings: {maxAttempts: 3, fixedDelayMs: 25, totalTimeoutMs: 500},
+        },
+      });
+      const path = `/trickle-then-ok?t=${label}`;
+      const req = Request.newBuilder().url(`${origin}${path}`).build();
+      const opts = RequestOptions.newBuilder().timeoutMs(500).build();
+      const started = defaultClock.monotonic();
+
+      let timer;
+      try {
+        const settled = await Promise.race([
+          runtime.send(req, opts).then(response => ({kind: 'done', response})),
+          new Promise(resolve => {
+            timer = setTimeout(() => {
+              resolve({kind: 'timeout'});
+            }, 1_500);
+          }),
+        ]);
+        assert.equal(settled.kind, 'done');
+        assert.equal(settled.response.status.code, 200);
+        assert.equal(await settled.response.text(), 'recovered');
+        assert.equal(routeHits.get(path), 2);
+        assert.ok(defaultClock.monotonic() - started < 1_500);
+      } finally {
+        clearTimeout(timer);
+        await transport.close();
+      }
+    });
+
+    it(`${label}: settles promptly when every attempt returns a trickling 503 under timeoutMs/totalTimeoutMs`, async () => {
+      const transport = createTransport();
+      const runtime = standardResilience(transport, {
+        retry: {
+          settings: {maxAttempts: 3, fixedDelayMs: 50, totalTimeoutMs: 500},
+        },
+      });
+      const path = `/always-trickle?t=${label}`;
+      const req = Request.newBuilder().url(`${origin}${path}`).build();
+      const opts = RequestOptions.newBuilder().timeoutMs(500).build();
+      const started = defaultClock.monotonic();
+
+      let timer;
+      try {
+        const settled = await Promise.race([
+          runtime.send(req, opts).then(
+            async response => {
+              const status = response.status.code;
+              await response.close();
+              return {kind: 'response', status};
+            },
+            error => ({kind: 'error', error}),
+          ),
+          new Promise(resolve => {
+            timer = setTimeout(() => {
+              resolve({kind: 'timeout'});
+            }, 1_500);
+          }),
+        ]);
+        assert.notEqual(settled.kind, 'timeout');
+        assert.ok((routeHits.get(path) ?? 0) >= 2);
+        assert.ok(defaultClock.monotonic() - started < 1_500);
+      } finally {
+        clearTimeout(timer);
+        await transport.close();
+      }
+    });
+
+    it(`${label}: toHttpError stops at 1 MiB and cancels an endless streaming 500 body`, async () => {
+      const transport = createTransport();
+      const req = Request.newBuilder()
+        .url(`${origin}/endless-500?t=${label}`)
+        .build();
+
+      let timer;
+      try {
+        const response = await transport.send(req);
+        const settled = await Promise.race([
+          toHttpError(response).then(error => ({kind: 'done', error})),
+          new Promise(resolve => {
+            timer = setTimeout(() => {
+              resolve({kind: 'timeout'});
+            }, 2_000);
+          }),
+        ]);
+        assert.equal(settled.kind, 'done');
+        assert.equal(settled.error.status, 500);
+        assert.equal(settled.error.body().contentLength, 1024 * 1024);
+      } finally {
+        clearTimeout(timer);
+        await transport.close();
+      }
+    });
+  }
 });

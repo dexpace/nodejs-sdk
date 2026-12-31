@@ -6,7 +6,7 @@
 // after cancellation), RETRY-34 (the prior-attempt trail rides BESIDE the surfaced error, discarded
 // on success, skip-self), XCUT-1 (the surfaced type does not depend on how many attempts ran -- the
 // final attempt's own error is what the engine hands back, cancellation included),
-// RETRY-35/RECOV-16 (body released before the wait, bounded buffering), RETRY-36/RECOV-19 (503,503,200
+// RETRY-35 (discarded body released unread before the wait), RETRY-36/RECOV-19 (503,503,200
 // terminates on the 200; a surviving response is returned LIVE), RETRY-39/40 (delay precedence; a
 // throwing override is non-fatal -- and a non-finite RETURN from one is the same case, falling back
 // to the schedule and logging through the same event; audit #67 / #78), RETRY-42/RECOV-28 (per-call
@@ -616,10 +616,11 @@ describe('the trail -- skip-self and single-attempt shapes (RETRY-34)', () => {
     expect(retryAttempts(only)).toEqual([]);
   });
 
-  test('a discarded 503 becomes a buffered HttpStatusError in the trail (RECOV-16)', async () => {
-    // The 503 is DISCARDED (attempt 1 retries), so it is remapped and buffered into the trail; the
-    // second attempt's IoError is what the loop surfaces. A 503 that instead SURVIVES the gates is
-    // never remapped -- covered by 'a response that SURVIVES the gates is returned live and unread'.
+  test('a discarded 503 becomes an HttpStatusError in the trail without draining its body (RETRY-34/RETRY-35)', async () => {
+    // The 503 is DISCARDED (attempt 1 retries), so it is closed unread and recorded as an
+    // HttpStatusError in the trail; the second attempt's IoError is what the loop surfaces. A 503
+    // that instead SURVIVES the gates is never remapped -- covered by 'a response that SURVIVES
+    // the gates is returned live and unread'.
     const dispatch = scriptedDispatch([
       success(countingResponse(503).response),
       failure(new IoError('final')),
@@ -982,30 +983,28 @@ describe('the trail with more than two entries (RETRY-34)', () => {
   });
 });
 
-describe('a failing release never becomes primary (RECOV-12, RETRY-35)', () => {
-  /**
-   * A response the engine must close ITSELF. A caller-widened sub-400 status makes `toHttpError`
-   * return null without consuming or closing (BODY-31 hands it back intact), so the engine's own
-   * release is the first and only close -- and unlike the 4xx/5xx path, where the body is already
-   * drained and `cancel()` is a no-op, here the source's cancel hook really runs and can fail.
-   */
-  function uncancellableResponse(): Response {
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(Uint8Array.from([1]));
-      },
-      cancel() {
-        throw new IoError('cancel blew up');
-      },
-    });
-    return Response.newBuilder()
-      .request(GET)
-      .protocol(Protocol.HTTP_1_1)
-      .status(Status.of(204))
-      .body(body)
-      .build();
-  }
+/** A response whose body's `cancel()` hook throws when the engine closes it unread. */
+function uncancellableResponse(
+  status = 204,
+  cancelError: Error = new IoError('cancel blew up'),
+): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(Uint8Array.from([1]));
+    },
+    cancel() {
+      throw cancelError;
+    },
+  });
+  return Response.newBuilder()
+    .request(GET)
+    .protocol(Protocol.HTTP_1_1)
+    .status(Status.of(status))
+    .body(body)
+    .build();
+}
 
+describe('a failing release never becomes primary (RECOV-12, RETRY-35)', () => {
   test('a release that throws does not discard the retry decision it was released for', async () => {
     let sends = 0;
     const dispatch: RetryDispatch = () => {
@@ -1030,66 +1029,56 @@ describe('a failing release never becomes primary (RECOV-12, RETRY-35)', () => {
   });
 });
 
-describe('a failing release -- masking and self-suppression', () => {
-  test('the drain failure stays primary when the release fails too', async () => {
-    const body = new ReadableStream<Uint8Array>({
-      pull() {
-        throw new IoError('socket died mid-drain');
+describe('a failing release -- masking and self-suppression (RECOV-12, RETRY-35)', () => {
+  function throwingNowClock(error: Error): Clock {
+    return {
+      now() {
+        throw error;
       },
-      cancel() {
-        throw new IoError('cancel failed too');
-      },
-    });
-    const hostile = Response.newBuilder()
-      .request(GET)
-      .protocol(Protocol.HTTP_1_1)
-      .status(Status.of(503))
-      .body(body)
-      .build();
+      monotonic: () => 0,
+      sleep: () => Promise.resolve(),
+    };
+  }
+
+  test('the schedule failure stays primary when the release fails too', async () => {
+    const hostile = uncancellableResponse(
+      503,
+      new IoError('cancel failed too'),
+    );
     const dispatch = scriptedDispatch([success(hostile)]);
 
-    const outcome = await runWithRetry(
-      GET,
-      dispatch,
-      configOf({maxAttempts: 3, fixedDelayMs: 0}),
-    );
+    const outcome = await runWithRetry(GET, dispatch, {
+      settings: retrySettings({maxAttempts: 3, fixedDelayMs: 0}),
+      clock: throwingNowClock(new IoError('clock failed during pacing')),
+      random: () => 0.5,
+    });
 
     expect(outcome.kind).toBe('failure');
     if (outcome.kind !== 'failure') return;
-    const primary = isSuppressedShape(outcome.error)
-      ? outcome.error.error
-      : outcome.error;
-    expect((primary as Error).message).toBe('socket died mid-drain');
+    expect(isSuppressedShape(outcome.error)).toBe(true);
+    if (!isSuppressedShape(outcome.error)) return;
+    expect((outcome.error.error as Error).message).toBe(
+      'clock failed during pacing',
+    );
+    expect((outcome.error.suppressed as Error).message).toBe(
+      'cancel failed too',
+    );
   });
 
   test('a release failure is never suppressed under itself', async () => {
-    // `Response.close()` memoizes its release promise, and cancelling an ERRORED stream rejects with
-    // the stream's stored error rather than calling the cancel hook -- so the release hands back the
-    // very instance already propagating. Without an identity guard that value would suppress itself.
-    const body = new ReadableStream<Uint8Array>({
-      pull() {
-        throw new IoError('socket died mid-drain');
-      },
-      cancel() {
-        throw new IoError('cancel failed too');
-      },
-    });
-    const hostile = Response.newBuilder()
-      .request(GET)
-      .protocol(Protocol.HTTP_1_1)
-      .status(Status.of(503))
-      .body(body)
-      .build();
+    const shared = new IoError('shared failure instance');
+    const hostile = uncancellableResponse(503, shared);
     const dispatch = scriptedDispatch([success(hostile)]);
 
-    const outcome = await runWithRetry(
-      GET,
-      dispatch,
-      configOf({maxAttempts: 3, fixedDelayMs: 0}),
-    );
+    const outcome = await runWithRetry(GET, dispatch, {
+      settings: retrySettings({maxAttempts: 3, fixedDelayMs: 0}),
+      clock: throwingNowClock(shared),
+      random: () => 0.5,
+    });
 
     expect(outcome.kind).toBe('failure');
     if (outcome.kind !== 'failure') return;
+    expect(outcome.error).toBe(shared);
     expect(isSuppressedShape(outcome.error)).toBe(false);
   });
 });
@@ -1202,5 +1191,131 @@ describe('Phase 7b retrofit: structured retry logging', () => {
     expect(overrideFailed[0]?.get('cause')).toBe(
       'delayOverride returned a non-finite delay: NaN',
     );
+  });
+});
+
+/** A 503 whose body never ends and stalls on any pull, modelling a trickling or endless peer (#118). */
+function stalling503(): {
+  readonly response: Response;
+  readonly pulls: () => number;
+  readonly cancelled: () => boolean;
+} {
+  let pulls = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(Uint8Array.from([120]));
+    },
+    pull() {
+      pulls += 1;
+      // Intentionally never enqueues or closes: any caller that tries to drain this hangs.
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const response = Response.newBuilder()
+    .request(GET)
+    .protocol(Protocol.HTTP_1_1)
+    .status(Status.of(503))
+    .body(body)
+    .build();
+  return {
+    response,
+    pulls: () => pulls,
+    cancelled: () => cancelled,
+  };
+}
+
+function raceTimeout<T>(
+  work: Promise<T>,
+  ms = 500,
+): Promise<
+  {readonly kind: 'done'; readonly value: T} | {readonly kind: 'timeout'}
+> {
+  return Promise.race([
+    work.then(value => ({kind: 'done' as const, value})),
+    new Promise<{readonly kind: 'timeout'}>(resolve => {
+      setTimeout(() => {
+        resolve({kind: 'timeout'});
+      }, ms).unref();
+    }),
+  ]);
+}
+
+describe('discarded responses are closed unread, never drained (#118, RETRY-35)', () => {
+  test('a slow or endless 503 body is cancelled unread and does not block the next attempt', async () => {
+    const slow = stalling503();
+    const ok = countingResponse(200);
+    const dispatch = scriptedDispatch([
+      success(slow.response),
+      success(ok.response),
+    ]);
+
+    const settled = await raceTimeout(
+      runWithRetry(GET, dispatch, configOf({maxAttempts: 3, fixedDelayMs: 0})),
+    );
+
+    expect(settled.kind).toBe('done');
+    if (settled.kind !== 'done') return;
+    expect(settled.value.kind).toBe('success');
+    if (settled.value.kind !== 'success') return;
+    expect(settled.value.value).toBe(ok.response);
+    expect(dispatch.calls).toHaveLength(2);
+    expect(slow.pulls()).toBe(0);
+    expect(slow.cancelled()).toBe(true);
+    expect(ok.cancelCount()).toBe(0);
+  });
+
+  test('a discarded 503 with an endless body closes unread when the next delay overshoots totalTimeoutMs', async () => {
+    const slow = stalling503();
+    const dispatch = scriptedDispatch([success(slow.response)]);
+
+    const settled = await raceTimeout(
+      runWithRetry(
+        GET,
+        dispatch,
+        configOf({maxAttempts: 3, fixedDelayMs: 600, totalTimeoutMs: 500}),
+      ),
+    );
+
+    expect(settled.kind).toBe('done');
+    if (settled.kind !== 'done') return;
+    expect(settled.value.kind).toBe('failure');
+    if (settled.value.kind !== 'failure') return;
+    expect(settled.value.error).toBeInstanceOf(HttpStatusError);
+    expect((settled.value.error as HttpStatusError).status).toBe(503);
+    expect((settled.value.error as HttpStatusError).body()).toBeUndefined();
+    expect(slow.pulls()).toBe(0);
+    expect(slow.cancelled()).toBe(true);
+  });
+});
+
+describe('discarded responses still populate the retry trail without reading (#118, RETRY-34)', () => {
+  test('a discarded 503 records an HttpStatusError in the trail without reading its body', async () => {
+    const slow = stalling503();
+    const finalError = new IoError('final');
+    const dispatch = scriptedDispatch([
+      success(slow.response),
+      failure(finalError),
+    ]);
+
+    const settled = await raceTimeout(
+      runWithRetry(GET, dispatch, configOf({maxAttempts: 2, fixedDelayMs: 0})),
+    );
+
+    expect(settled.kind).toBe('done');
+    if (settled.kind !== 'done') return;
+    expect(settled.value.kind).toBe('failure');
+    if (settled.value.kind !== 'failure') return;
+    expect(settled.value.error).toBe(finalError);
+    const priors = retryAttempts(settled.value.error);
+    expect(priors).toHaveLength(1);
+    expect(priors[0]).toBeInstanceOf(HttpStatusError);
+    expect((priors[0] as HttpStatusError).status).toBe(503);
+    expect((priors[0] as HttpStatusError).body()).toBeUndefined();
+    expect((priors[0] as HttpStatusError).preview()).toBeNull();
+    expect(slow.pulls()).toBe(0);
+    expect(slow.cancelled()).toBe(true);
   });
 });

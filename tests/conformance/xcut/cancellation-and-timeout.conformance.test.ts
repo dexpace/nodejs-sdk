@@ -243,7 +243,7 @@ describe('RETRY-34: the trail survives the unwrapped cancellation', () => {
 
     // Surfacing the cancellation unwrapped is not allowed to LOSE the 500 that provoked the retry
     // in the first place -- that was the one thing the `SuppressedError` wrapper did buy. It rides
-    // in the trail instead, and the retired response is a buffered `HttpStatusError` (RECOV-16).
+    // in the trail instead, and the retired response is an `HttpStatusError` (RETRY-34/RETRY-35).
     const priors = retryAttempts(surfaced);
     expect(priors).toHaveLength(1);
     expect(priors[0]).toBeInstanceOf(HttpStatusError);

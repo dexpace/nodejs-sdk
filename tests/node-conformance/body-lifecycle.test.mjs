@@ -234,6 +234,66 @@ describe('toHttpError buffering on Node', () => {
     assert.equal(await toHttpError(response), null);
     assert.deepEqual([...(await response.bytes())], [1, 2, 3]);
   });
+
+  it('stops reading at the 1 MiB cap and cancels a 20 MiB stream on Node (#118)', async () => {
+    const chunkSize = 64 * 1024;
+    let chunksPulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (chunksPulled >= 320) {
+          controller.close();
+          return;
+        }
+        chunksPulled += 1;
+        controller.enqueue(new Uint8Array(chunkSize).fill(65));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const error = await toHttpError(responseWith(500, stream));
+    assert.ok(error);
+    assert.equal(error.body().contentLength, 1024 * 1024);
+    assert.equal(cancelled, true);
+    assert.ok(chunksPulled <= 17, `expected <= 17 pulls, got ${chunksPulled}`);
+  });
+
+  it('resolves promptly and cancels an endless stream that stalls after 1 MiB on Node (#118)', async () => {
+    const chunkSize = 64 * 1024;
+    let chunksPulled = 0;
+    let cancelled = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled <= 16) {
+          controller.enqueue(new Uint8Array(chunkSize).fill(66));
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    let timer;
+    const settled = await Promise.race([
+      toHttpError(responseWith(500, stream)).then(error => ({
+        kind: 'done',
+        error,
+      })),
+      new Promise(resolve => {
+        timer = setTimeout(() => {
+          resolve({kind: 'timeout'});
+        }, 1_000);
+      }),
+    ]);
+    clearTimeout(timer);
+
+    assert.equal(settled.kind, 'done');
+    assert.equal(settled.error.body().contentLength, 1024 * 1024);
+    assert.equal(cancelled, true);
+  });
 });
 
 describe("the multipart Content-Type parses in Node's own FormData reader (HTTP-51)", () => {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/retry/engine.ts
-import {toHttpError} from '../body/http-status-error.js';
+import {HttpStatusError} from '../body/http-status-error.js';
 import {abortToSdkError} from '../cancellation.js';
 import {invariant} from '../invariant.js';
 import type {Clock} from '../config/clock.js';
@@ -174,23 +174,30 @@ function resolveDelay(hint: number | null, state: LoopState): number {
 }
 
 /**
- * Turns a response the loop is DISCARDING into the throwable its trail entry carries, buffering a
- * bounded copy of the body (RETRY-35/RECOV-16). Only ever called on a response that already failed
- * the gates -- a surviving response is returned live and untouched.
+ * Turns a response the loop is DISCARDING into the throwable its trail entry carries without
+ * draining the body (RETRY-35). Only ever called on a response that already failed the gates -- a
+ * surviving response is returned live and untouched.
+ *
+ * Deliberately does NOT call `toHttpError()` to drain or buffer the discarded body: a slow or
+ * endless error body on an attempt the engine is discarding has no signal or deadline bound on
+ * its read and would hang retries past `timeoutMs` and `totalTimeoutMs` (#118). `retireAndSchedule`
+ * closes the response unread through `releaseQuietly()`, releasing the connection before the
+ * backoff wait (RETRY-35). Recorded in `docs/deviations.md` against RECOV-16/RECOV-19's
+ * buffer-on-retry clause.
  */
-async function retire(response: Response): Promise<unknown> {
-  // `toHttpError` returns null for a status outside 400-599, reachable only when a caller widens the
-  // retryable set to include one. 5a fabricated `new HttpStatusError(<that status>, ...)` here, which
-  // carried a status outside BODY-31's band -- the "successful exception" XCUT-8 forbids, built by
-  // core itself, and the reason N2's "nothing in packages/core constructs one this way" was false.
-  // The discarded response still owes RETRY-34 a trail entry, so it gets a leaf that says what
-  // actually happened rather than one that claims an HTTP failure that did not occur. The response
-  // is NOT consumed on this path (BODY-31 hands it back intact), so the caller's `finally` closes
-  // it.
-  return (
-    (await toHttpError(response)) ??
-    new RetryDiscardedResponseError(response.status.code)
-  );
+function retire(response: Response): unknown {
+  // `status.isError` holds only for HTTP-11's 400-599 band. A caller-widened `retryableStatuses`
+  // can include a sub-400 code; constructing `HttpStatusError` there would fabricate the
+  // "successful exception" XCUT-8 forbids (and throw `HttpStatusValidationError`). The discarded
+  // response still owes RETRY-34 a trail entry, so non-error statuses get
+  // `RetryDiscardedResponseError` instead.
+  return response.status.isError
+    ? new HttpStatusError(
+        response.status.code,
+        undefined,
+        response.headers.get('content-type'),
+      )
+    : new RetryDiscardedResponseError(response.status.code);
 }
 
 /** What the schedule step decided, before the release outcome is folded in. */
@@ -201,15 +208,9 @@ interface Schedule {
 }
 
 /**
- * Reads the pacing hint off the STILL-OPEN response and resolves the delay.
- *
- * Ordering is load-bearing: `toHttpError` drains the body and drops the headers, so the hint must be
- * read first.
+ * Reads the pacing hint off the STILL-OPEN response and resolves the delay (RETRY-35).
  */
-async function scheduleFrom(
-  outcome: Outcome<Response>,
-  state: LoopState,
-): Promise<Schedule> {
+function scheduleFrom(outcome: Outcome<Response>, state: LoopState): Schedule {
   // The exception path skips the header step, having no headers (RETRY-39).
   const hint =
     outcome.kind === 'success'
@@ -220,7 +221,7 @@ async function scheduleFrom(
         )
       : null;
   const error =
-    outcome.kind === 'success' ? await retire(outcome.value) : outcome.error;
+    outcome.kind === 'success' ? retire(outcome.value) : outcome.error;
   const delayMs = resolveDelay(hint, state);
   // Tested BEFORE the clamp: the clamp would hide the overshoot it exists to report.
   return {
@@ -231,8 +232,8 @@ async function scheduleFrom(
 }
 
 /**
- * Retires the response the loop is discarding and schedules the wait, releasing the response on
- * every exit (RETRY-35's second clause) without ever letting the release outcome become primary.
+ * Retires the response the loop is discarding and schedules the wait, releasing the response unread
+ * on every exit (RETRY-35) without ever letting the release outcome become primary.
  *
  * The budget-overshoot abort lands HERE rather than in `decideRetry`'s gate block because the delay
  * it tests is not known until the pacing hint has been read off the live response. By that point the
@@ -247,7 +248,7 @@ async function retireAndSchedule(
   const response = outcome.kind === 'success' ? outcome.value : undefined;
   let schedule: Schedule;
   try {
-    schedule = await scheduleFrom(outcome, state);
+    schedule = scheduleFrom(outcome, state);
   } catch (error) {
     throw withReleaseFailure(error, await releaseQuietly(response));
   }
@@ -465,9 +466,9 @@ export async function runWithRetry(
       await waitFor(decision.delayMs, config);
     } catch (error) {
       // RETRY-33 literally, not merely as a rejected promise. Three things under here can throw --
-      // `stampAttempt`'s header build, `toHttpError`'s body drain, and a misbehaving injected
-      // clock's `sleep` -- and letting any of them escape would discard the whole suppressed trail
-      // RETRY-34 requires the surfaced failure to carry.
+      // `stampAttempt`'s header build, `scheduleFrom`'s pacing/clock computation, and a misbehaving
+      // injected clock's `sleep` -- and letting any of them escape would discard the whole
+      // suppressed trail RETRY-34 requires the surfaced failure to carry.
       return attachTrail(failure(error), trail);
     }
   }
