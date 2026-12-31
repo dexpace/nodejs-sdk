@@ -30,6 +30,11 @@ const MAX_PORT = 65_535;
  */
 const DECIMAL_DIGITS = /^\d+$/u;
 
+// No `as unique symbol` cast: TypeScript rejects `unique symbol` in a type assertion (TS1335). A
+// `const` initialized directly by a `Symbol.for()` call already gets the `unique symbol` type, which
+// is what makes it usable as a computed member name below.
+const INSPECT: unique symbol = Symbol.for('nodejs.util.inspect.custom');
+
 /** The proxy transports CFG-22 enumerates. @public */
 export type ProxyType = 'http' | 'socks4' | 'socks5';
 
@@ -37,7 +42,10 @@ export type ProxyType = 'http' | 'socks4' | 'socks5';
 export interface ProxyCredentials {
   /** The proxy user name, already percent-decoded. */
   readonly username: string;
-  /** The proxy password, already percent-decoded. Never rendered by `toString`. */
+  /**
+   * The proxy password, already percent-decoded. Never rendered by `toString`, `util.inspect`,
+   * `console.log`, or `JSON.stringify` on credentials produced by {@link createProxyOptions}.
+   */
   readonly password: string;
 }
 
@@ -55,9 +63,10 @@ export interface ProxyCredentials {
  * than a `toString(): string` member: every object satisfies such a member through
  * `Object.prototype`, so declaring it here would state a contract the type cannot enforce while
  * forcing every other signature in this module to `Omit` it back out. A `createProxyOptions` instance
- * additionally carries an own `toString` that delegates to the same function, so interpolating one
- * into a log masks; a hand-built object literal has no such obligation and renders as an ordinary
- * object -- which leaks nothing either.
+ * additionally carries own non-enumerable `toString` and `nodejs.util.inspect.custom` hooks that
+ * delegate to the same function, and wraps `credentials` so the password never appears in
+ * `console.log`, `util.inspect`, or `JSON.stringify`; a hand-built object literal has no such
+ * obligation and renders as an ordinary object.
  *
  * @public
  */
@@ -281,9 +290,48 @@ export interface ProxyOptionsInit {
 }
 
 /**
- * Builds a frozen {@link ProxyOptions} carrying an own `toString` that delegates to
- * {@link formatProxyOptions}, so interpolating the result into a log masks credentials (CFG-22), and
- * whose bypass globs are compiled once, here, rather than on every bypass decision (CFG-23).
+ * Runtime representation of {@link ProxyCredentials} produced by {@link createProxyOptions}.
+ *
+ * Keeps the password in a `#private` field (matching `BasicCredential` in `auth/credential.ts`),
+ * while exposing `readonly password` through a non-enumerable prototype getter so the public
+ * {@link ProxyCredentials} interface and `@dexpace/transport-undici`'s `ProxyAgent` wiring keep
+ * working unchanged. Because `#password` is unreachable via own-property enumeration, `Object.keys`,
+ * object spread, `JSON.stringify`, `console.log`, and `util.inspect` (with or without
+ * `customInspect` or `showHidden`) never reveal the password (CFG-22).
+ */
+class RedactedProxyCredentials implements ProxyCredentials {
+  readonly username: string;
+  readonly #password: string;
+
+  constructor(username: string, password: string) {
+    this.username = username;
+    this.#password = password;
+    Object.freeze(this);
+  }
+
+  get password(): string {
+    return this.#password;
+  }
+
+  toString(): string {
+    return `ProxyCredentials{username=${this.username}, password=***}`;
+  }
+
+  toJSON(): {readonly username: string} {
+    return {username: this.username};
+  }
+
+  [INSPECT](): string {
+    return this.toString();
+  }
+}
+
+/**
+ * Builds a frozen {@link ProxyOptions} carrying own non-enumerable `toString` and
+ * `nodejs.util.inspect.custom` hooks that delegate to {@link formatProxyOptions}, plus redacted
+ * frozen credentials whose password never appears in `console.log`, `util.inspect`, or
+ * `JSON.stringify` (CFG-22), and whose bypass globs are compiled once, here, rather than on every
+ * bypass decision (CFG-23).
  *
  * @param init - the proxy's fields; `nonProxyHosts` defaults to empty and `bypassAll` to `false`.
  * @returns the frozen proxy configuration.
@@ -293,16 +341,28 @@ export interface ProxyOptionsInit {
 export function createProxyOptions(init: ProxyOptionsInit): ProxyOptions {
   const nonProxyHosts = Object.freeze([...(init.nonProxyHosts ?? [])]);
   compileGlobs(nonProxyHosts);
-  const fields = {
+  const credentials =
+    init.credentials === undefined
+      ? undefined
+      : new RedactedProxyCredentials(
+          init.credentials.username,
+          init.credentials.password,
+        );
+  const options: ProxyOptions = {
     type: init.type,
     host: init.host,
     port: init.port,
     nonProxyHosts,
-    credentials: init.credentials,
+    credentials,
     challengeHandler: init.challengeHandler,
     bypassAll: init.bypassAll ?? false,
   };
-  return Object.freeze({...fields, toString: () => formatProxyOptions(fields)});
+  const toString = (): string => formatProxyOptions(options);
+  Object.defineProperties(options, {
+    toString: {value: toString, enumerable: false},
+    [INSPECT]: {value: toString, enumerable: false},
+  });
+  return Object.freeze(options);
 }
 
 /**
