@@ -3,11 +3,13 @@
 import {DexpaceError} from '../http/errors.js';
 
 /**
- * A misuse or precondition failure of the pagination engine: a non-positive page cap at construction
- * (PAGE-9), or a second iterator on the single-use page-level view (PAGE-14).
+ * A misuse, precondition, or non-error-band status failure of the pagination engine: a non-positive page cap at
+ * construction (PAGE-9), a second iterator on the single-use page-level view (PAGE-14), or an unexpected
+ * non-2xx, non-4xx/5xx HTTP status (such as an unfollowed 3xx) returned by a page exchange.
  *
- * Not used for transport, parse, or close failures — those propagate as whatever the underlying layer raised,
- * because PAGE-28 requires the *original* cause to surface rather than a pagination-flavored wrapper.
+ * Not used for transport, 4xx/5xx HTTP status, parse, or close failures — those propagate as whatever the
+ * underlying layer raised (such as `HttpStatusError` on 4xx/5xx), because PAGE-28 requires the *original*
+ * cause to surface rather than a pagination-flavored wrapper.
  *
  * @public
  */

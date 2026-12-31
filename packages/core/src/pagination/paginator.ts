@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/pagination/paginator.ts
+import {toHttpError} from '../body/http-status-error.js';
+import {abortToSdkError} from '../cancellation.js';
+import type {DexpaceError} from '../http/errors.js';
 import type {Request} from '../http/request.js';
 import type {RequestOptions} from '../http/request-options.js';
 import type {Response} from '../http/response.js';
@@ -43,11 +46,16 @@ export interface PaginatorInit<T> {
  * **Laziness is free** (PAGE-6): a generator body does not run until its first `.next()`, so constructing this
  * object, calling `items()`, and taking its iterator all trigger zero exchanges.
  *
+ * **Non-2xx responses** are rejected before the strategy sees them: a 4xx/5xx page is drained/closed via
+ * {@link toHttpError} and raises {@link HttpStatusError}; any other non-2xx page (1xx, unfollowed 3xx) is
+ * closed and raises {@link PaginationError}.
+ *
  * **Cancellation race** (PAGE-33), inherent and worth knowing: if `signal` aborts *before* the transport
  * delivers a response, that response never reaches this engine and releasing it is the transport's
  * responsibility — cancelling a walk cannot reach into a response it was never handed. Conversely, a page
  * request already dispatched may still complete after the abort; when it does, this engine closes and discards
- * that response rather than yielding it.
+ * that response and rejects with {@link CancellationError} (or {@link TransportFailureError} for a timeout
+ * signal), matching an abort observed at a page boundary rather than ending the loop cleanly with partial data.
  *
  * @public
  */
@@ -97,6 +105,11 @@ export class Paginator<T> {
    *
    * Re-iterable, unlike {@link Paginator.pages}: PAGE-14 scopes single-use to the page-level view, and PAGE-8 requires
    * independent iterations to work.
+   *
+   * @throws {@link HttpStatusError} when a page exchange returns a 4xx or 5xx status.
+   * @throws {@link PaginationError} when a page exchange returns a non-2xx, non-4xx/5xx status (such as an unfollowed 3xx).
+   * @throws {@link CancellationError} when the walk's `signal` is aborted by the caller.
+   * @throws {@link TransportFailureError} when the walk's `signal` aborts with a `TimeoutError` (e.g. `AbortSignal.timeout`).
    */
   items(): AsyncIterable<T> {
     const walk = this.#walk.bind(this);
@@ -137,6 +150,12 @@ export class Paginator<T> {
    * from the engine"), so it returns a new, independent view. Guarding `pages()` too would make the engine
    * stateful, which PAGE-8 forbids ("the engine itself MUST hold only immutable configuration and be safe to
    * share") and would break two concurrent callers sharing one `Paginator`.
+   *
+   * @throws {@link PaginationError} when a second iterator is obtained from the same `pages()` view (PAGE-14),
+   *   or when a page exchange returns a non-2xx, non-4xx/5xx status.
+   * @throws {@link HttpStatusError} when a page exchange returns a 4xx or 5xx status.
+   * @throws {@link CancellationError} when the walk's `signal` is aborted by the caller.
+   * @throws {@link TransportFailureError} when the walk's `signal` aborts with a `TimeoutError` (e.g. `AbortSignal.timeout`).
    */
   pages(): AsyncIterable<Page<T>> {
     const walk = this.#walk.bind(this);
@@ -168,10 +187,21 @@ export class Paginator<T> {
 
     try {
       while (request !== undefined) {
-        // PAGE-25/PAGE-26: check abort before dispatch so no extra request is sent past the abort boundary.
-        if (isAborted(signal)) return;
         // PAGE-9: cap stops the walk even when the strategy still reports a next request.
+        // Checked ahead of `signal`: once the requested page count is delivered, no further exchange
+        // is needed, matching natural end-of-stream (`request === undefined`).
         if (maxPages !== undefined && fetched >= maxPages) return;
+
+        // PAGE-25 (and PAGE-26 deviation — see docs/deviations.md): check abort before dispatch so
+        // no extra request is sent past the abort boundary, and reject with the SDK's typed abort
+        // error rather than ending a `for await` loop cleanly with partial data.
+        const preAbort = abortError(signal);
+        if (preAbort !== undefined) {
+          const previous = held;
+          held = undefined;
+          await closeQuietly(previous);
+          throw preAbort;
+        }
 
         // PAGE-12: release the previous page before dispatching the next request, so the two-page window
         // does not hold connections open across subsequent network exchanges.
@@ -184,12 +214,16 @@ export class Paginator<T> {
         const response = await transport.send(request, options, signal);
         fetched += 1;
 
-        // PAGE-26/PAGE-33: an abort that landed while this exchange was in flight means the page must be
-        // dropped AND closed rather than delivered.
-        if (isAborted(signal)) {
+        // PAGE-26/PAGE-33 (deviation — see docs/deviations.md): an abort that landed while this
+        // exchange was in flight means the page must be dropped AND closed, then rejected via
+        // `abortToSdkError` rather than ending cleanly with partial data.
+        const postAbort = abortError(signal);
+        if (postAbort !== undefined) {
           await closeQuietly(response);
-          return;
+          throw postAbort;
         }
+
+        await assertSuccessOrClose(response);
 
         const info: PageInfo<T> = await parseOrClose(
           strategy,
@@ -208,6 +242,38 @@ export class Paginator<T> {
       if (held !== undefined) await held.close();
     }
   }
+}
+
+/**
+ * Rejects any non-2xx page response before the pagination strategy sees it.
+ *
+ * - **2xx** (`isSuccess`) — returns untouched so `strategy.parse` can read the body.
+ * - **4xx / 5xx** (`isError`) — delegates to {@link toHttpError}, which buffers a bounded copy of the
+ *   error body inside the response's close-guaranteeing scope, then throws {@link HttpStatusError}.
+ * - **any other non-2xx** (1xx, unfollowed 3xx, or out-of-band status) — closes the response inline
+ *   and throws {@link PaginationError}, suppressing any close failure under it.
+ */
+async function assertSuccessOrClose(response: Response): Promise<void> {
+  const {status} = response;
+  if (status.isSuccess) return;
+
+  if (status.isError) {
+    const httpError = await toHttpError(response);
+    // `toHttpError` returns null only outside 400..599, which `status.isError` has already excluded.
+    invariant(
+      httpError !== null,
+      'toHttpError returned null for a 4xx/5xx response',
+    );
+    throw httpError;
+  }
+
+  return closeThenRethrow(
+    response,
+    new PaginationError(
+      `unexpected non-2xx HTTP status ${String(status.code)} while paginating`,
+    ),
+    'pagination received a non-2xx response',
+  );
 }
 
 /**
@@ -266,7 +332,7 @@ function pageOrClose<T>(
 }
 
 /**
- * Release `response`, then rethrow `primary`. Shared by the two inline-close paths so they cannot drift: a close
+ * Release `response`, then rethrow `primary`. Shared by the inline-close paths so they cannot drift: a close
  * failure is attached as suppressed and never masks the failure that got here first (PAGE-13, PAGE-15).
  */
 async function closeThenRethrow(
@@ -286,15 +352,26 @@ async function closeThenRethrow(
   throw primary;
 }
 
-/** PAGE-26: on an already-settled cancellation path, a close error is swallowed — nothing is left to report to. */
-async function closeQuietly(response: Response): Promise<void> {
+/** PAGE-26: on a cancellation path, a close error is swallowed so it cannot mask the abort error. */
+async function closeQuietly(
+  resource: {close(): Promise<void>} | undefined,
+): Promise<void> {
+  if (resource === undefined) return;
   try {
-    await response.close();
+    await resource.close();
   } catch {
-    // Deliberately swallowed: the walk has already ended and there is no in-flight result to attach this to.
+    // Deliberately swallowed: the cancellation error stays primary and must not be masked by teardown.
   }
 }
 
-function isAborted(signal?: AbortSignal): boolean {
-  return signal?.aborted === true;
+/**
+ * Returns the typed SDK error when `signal` is aborted, or `undefined` otherwise.
+ *
+ * Kept behind a helper so TypeScript does not narrow `signal.aborted` to `false` across
+ * `await transport.send(...)` — an external abort can flip it while the exchange is in flight.
+ */
+function abortError(signal: AbortSignal | undefined): DexpaceError | undefined {
+  return signal?.aborted === true
+    ? abortToSdkError(signal, signal.reason)
+    : undefined;
 }
