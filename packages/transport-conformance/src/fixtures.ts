@@ -88,17 +88,42 @@ function routeBodyless(pathname: string, res: ServerResponse): boolean {
   }
 }
 
-function route(
-  pathname: string,
+function handleRequireContentLength(
   req: IncomingMessage,
   res: ServerResponse,
 ): void {
-  if (routeBodyless(pathname, res)) return;
+  const chunks: Buffer[] = [];
+  req.on('data', (chunk: Buffer) => chunks.push(chunk));
+  req.on('end', () => {
+    const receivedBytes = Buffer.concat(chunks).byteLength;
+    const contentLength = req.headers['content-length'];
+    const transferEncoding = req.headers['transfer-encoding'];
+    const status = contentLength === undefined ? 411 : 200;
+    res.writeHead(status, {'content-type': 'application/json'});
+    res.end(
+      JSON.stringify({
+        status,
+        contentLength,
+        transferEncoding,
+        receivedBytes,
+      }),
+    );
+  });
+}
+
+function routeEcho(
+  pathname: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): boolean {
   switch (pathname) {
     case '/echo-headers':
       res.writeHead(200, {'content-type': 'application/json'});
       res.end(JSON.stringify(req.headers));
-      return;
+      return true;
+    case '/require-content-length':
+      handleRequireContentLength(req, res);
+      return true;
     case '/echo-body': {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -106,8 +131,21 @@ function route(
         res.writeHead(200, {'content-type': 'application/octet-stream'});
         res.end(Buffer.concat(chunks));
       });
-      return;
+      return true;
     }
+    default:
+      return false;
+  }
+}
+
+function route(
+  pathname: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
+  if (routeBodyless(pathname, res)) return;
+  if (routeEcho(pathname, req, res)) return;
+  switch (pathname) {
     case '/early-response':
       // Answers without ever draining the request body, so a streaming producer is still running
       // when the response is delivered -- the window TRANSPORT-19's post-delivery clause lives in.

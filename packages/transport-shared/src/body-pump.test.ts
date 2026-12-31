@@ -3,13 +3,38 @@
 // Exercises: TRANSPORT-17 (a body is written exactly once), TRANSPORT-19 (an abandoned streaming
 // producer is unblocked, teardown idempotent), BODY-8 (the sink's creator owns closing it)
 import {describe, expect, test} from 'bun:test';
-import {byteArrayBody, type Body} from '@dexpace/core';
+import {byteArrayBody, EndOfStreamError, type Body} from '@dexpace/core';
 import {
   isMaterializable,
   materializeBody,
   producerFailure,
   pumpBody,
 } from './body-pump.js';
+
+function declaredLengthBody(opts: {
+  readonly replayable: boolean;
+  readonly contentLength: number;
+  readonly chunks: readonly Uint8Array[];
+  readonly swallowWriteError?: boolean;
+}): Body {
+  return {
+    kind: opts.replayable ? 'byte-array' : 'stream',
+    mediaType: 'application/octet-stream',
+    contentLength: opts.contentLength,
+    replayable: opts.replayable,
+    async writeTo(sink) {
+      const writer = sink.getWriter();
+      try {
+        for (const chunk of opts.chunks) {
+          await writer.write(chunk);
+        }
+        await writer.close();
+      } catch (error) {
+        if (!opts.swallowWriteError) throw error;
+      }
+    },
+  };
+}
 
 function countingBody(closesSink: boolean): Body & {readonly writes: number[]} {
   const writes: number[] = [];
@@ -179,5 +204,177 @@ describe('materializeBody / isMaterializable', () => {
     expect(isMaterializable(small, 10)).toBe(true);
     expect(isMaterializable(small, 0)).toBe(false);
     expect(isMaterializable(countingBody(true), 10)).toBe(false);
+    expect(
+      isMaterializable(
+        declaredLengthBody({
+          replayable: true,
+          contentLength: 1.5,
+          chunks: [],
+        }),
+        10,
+      ),
+    ).toBe(false);
+    expect(
+      isMaterializable(
+        declaredLengthBody({
+          replayable: true,
+          contentLength: Number.NaN,
+          chunks: [],
+        }),
+        10,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('materializeBody declared length enforcement (BODY-35)', () => {
+  test('rejects a body that writes fewer bytes than declared', async () => {
+    const body = declaredLengthBody({
+      replayable: true,
+      contentLength: 10,
+      chunks: [new Uint8Array(5)],
+    });
+    const error = await rejection(materializeBody(body));
+    expect(error).toBeInstanceOf(EndOfStreamError);
+    expect(error).toMatchObject({delivered: 5, requested: 10});
+  });
+
+  test('rejects a body that writes more bytes than declared', async () => {
+    const body = declaredLengthBody({
+      replayable: true,
+      contentLength: 10,
+      chunks: [new Uint8Array(6), new Uint8Array(6)],
+    });
+    const error = await rejection(materializeBody(body));
+    expect(error).toBeInstanceOf(EndOfStreamError);
+    expect(error).toMatchObject({delivered: 12, requested: 10});
+  });
+
+  test('still fails even if writeTo swallows an overrun rejection', async () => {
+    const body = declaredLengthBody({
+      replayable: true,
+      contentLength: 10,
+      chunks: [new Uint8Array(10), new Uint8Array(5)],
+      swallowWriteError: true,
+    });
+    const error = await rejection(materializeBody(body));
+    expect(error).toBeInstanceOf(EndOfStreamError);
+    expect(error).toMatchObject({delivered: 15, requested: 10});
+  });
+
+  test('accepts zero-length bodies and rejects overrun past 0', async () => {
+    const empty = declaredLengthBody({
+      replayable: true,
+      contentLength: 0,
+      chunks: [],
+    });
+    expect((await materializeBody(empty)).byteLength).toBe(0);
+
+    const nonEmpty = declaredLengthBody({
+      replayable: true,
+      contentLength: 0,
+      chunks: [new Uint8Array(1)],
+    });
+    const error = await rejection(materializeBody(nonEmpty));
+    expect(error).toBeInstanceOf(EndOfStreamError);
+    expect(error).toMatchObject({delivered: 1, requested: 0});
+  });
+});
+
+describe('pumpBody declared length enforcement (BODY-35)', () => {
+  test('rejects a streaming body that writes fewer bytes than declared', async () => {
+    const body = declaredLengthBody({
+      replayable: false,
+      contentLength: 10,
+      chunks: [new Uint8Array(5)],
+    });
+    const pump = pumpBody(body);
+    const [doneError, readError] = await Promise.all([
+      rejection(pump.done),
+      rejection(drain(pump.readable)),
+    ]);
+    expect(doneError).toBeInstanceOf(EndOfStreamError);
+    expect(doneError).toMatchObject({delivered: 5, requested: 10});
+    expect(readError).toBeDefined();
+  });
+
+  test('refuses an overrunning chunk before forwarding it to the readable', async () => {
+    const body = declaredLengthBody({
+      replayable: false,
+      contentLength: 10,
+      chunks: [new Uint8Array(6).fill(65), new Uint8Array(6).fill(66)],
+    });
+    const pump = pumpBody(body);
+    const received: number[] = [];
+    const reader = pump.readable.getReader();
+    const readError = await rejection(
+      (async () => {
+        for (;;) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          received.push(...value);
+        }
+      })(),
+    );
+    const doneError = await rejection(pump.done);
+    expect(doneError).toBeInstanceOf(EndOfStreamError);
+    expect(doneError).toMatchObject({delivered: 12, requested: 10});
+    expect(readError).toBeDefined();
+    // Only the first 6 bytes may ever reach the wire; the straddling 6-byte chunk must not.
+    expect(received.length).toBe(6);
+  });
+
+  test('still fails when writeTo swallows the overrun rejection after writing declared bytes', async () => {
+    const body = declaredLengthBody({
+      replayable: false,
+      contentLength: 10,
+      chunks: [new Uint8Array(10), new Uint8Array(5)],
+      swallowWriteError: true,
+    });
+    const pump = pumpBody(body);
+    const [doneError] = await Promise.all([
+      rejection(pump.done),
+      rejection(drain(pump.readable)),
+    ]);
+    expect(doneError).toBeInstanceOf(EndOfStreamError);
+    expect(doneError).toMatchObject({delivered: 15, requested: 10});
+  });
+});
+
+describe('pumpBody onProducerError hook', () => {
+  test('invokes onProducerError on producer failure, but not on abandon', async () => {
+    const seen: unknown[] = [];
+    const body = declaredLengthBody({
+      replayable: false,
+      contentLength: 10,
+      chunks: [new Uint8Array(5)],
+    });
+    const pump = pumpBody(body, {
+      onProducerError: error => {
+        seen.push(error);
+      },
+    });
+    await Promise.all([rejection(pump.done), rejection(drain(pump.readable))]);
+    expect(seen.length).toBe(1);
+    expect(seen[0]).toBeInstanceOf(EndOfStreamError);
+
+    const abandonedSeen: unknown[] = [];
+    const stalled: Body = {
+      kind: 'stream',
+      mediaType: undefined,
+      contentLength: -1,
+      replayable: false,
+      async writeTo(sink) {
+        const writer = sink.getWriter();
+        for (;;) await writer.write(new Uint8Array(64 * 1024));
+      },
+    };
+    const abandonedPump = pumpBody(stalled, {
+      onProducerError: error => {
+        abandonedSeen.push(error);
+      },
+    });
+    await abandonedPump.abandon(new Error('cancelled'));
+    expect(abandonedSeen.length).toBe(0);
   });
 });

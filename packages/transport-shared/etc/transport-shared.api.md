@@ -82,6 +82,7 @@ export function mapOutboundHeaders(headers: Headers_2, forbidden: readonly strin
 //
 // @internal
 export interface MapOutboundHeadersOptions {
+    readonly bodyDerivedContentLength?: number | undefined;
     readonly bodyDerivedMediaType?: string | undefined;
 }
 
@@ -98,7 +99,14 @@ export function producerFailure(done: Promise<void> | undefined): Promise<never>
 // Warning: (ae-internal-missing-underscore) The name "pumpBody" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
-export function pumpBody(body: Body_2): BodyPump;
+export function pumpBody(body: Body_2, options?: PumpBodyOptions): BodyPump;
+
+// Warning: (ae-internal-missing-underscore) The name "PumpBodyOptions" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export interface PumpBodyOptions {
+    readonly onProducerError?: ((error: unknown) => void) | undefined;
+}
 
 // Warning: (ae-internal-missing-underscore) The name "requireValidDefaultTimeoutMs" should be prefixed with an underscore because the declaration is marked as @internal
 //

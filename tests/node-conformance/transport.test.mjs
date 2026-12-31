@@ -23,7 +23,9 @@
 // HTTP-35 (a defaultTimeoutMs AbortSignal.timeout() cannot take is refused at the factory -- Node
 // throws RangeError for two of the values Bun accepts),
 // TRANSPORT-25 (the response body is a lazily-read stream and close releases it), TRANSPORT-29/SEAM-12
-// (concurrent sends), SEAM-16 (an abort after delivery must not close the delivered body).
+// (concurrent sends), SEAM-16 (an abort after delivery must not close the delivered body),
+// BODY-35 with TRANSPORT-11 (known Content-Length preserved on streamed bodies, caller Content-Length
+// dropped and replaced, and mismatched custom replayable/non-replayable bodies fail the send).
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {after, before, describe, it} from 'node:test';
@@ -31,7 +33,15 @@ import {mkdtemp, rm, truncate, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {Headers, isIoError, Request, RequestOptions} from '@dexpace/core';
+import {
+  byteArrayBody,
+  EndOfStreamError,
+  Headers,
+  isIoError,
+  Request,
+  RequestOptions,
+  streamBody,
+} from '@dexpace/core';
 import {fileBody} from '@dexpace/body-file';
 import {fetchTransport} from '@dexpace/transport-fetch';
 import {undiciTransport} from '@dexpace/transport-undici';
@@ -121,6 +131,26 @@ describe('the transport adapters on the Node runtime', () => {
           'content-length': String(FIXED_LENGTH_BODY.length),
         });
         res.end(FIXED_LENGTH_BODY);
+        return;
+      }
+      if (pathname === '/require-content-length') {
+        const chunks = [];
+        req.on('data', chunk => chunks.push(chunk));
+        req.on('end', () => {
+          const receivedBytes = Buffer.concat(chunks).byteLength;
+          const contentLength = req.headers['content-length'];
+          const transferEncoding = req.headers['transfer-encoding'];
+          const status = contentLength === undefined ? 411 : 200;
+          res.writeHead(status, {'content-type': 'application/json'});
+          res.end(
+            JSON.stringify({
+              status,
+              contentLength,
+              transferEncoding,
+              receivedBytes,
+            }),
+          );
+        });
         return;
       }
       const chunks = [];
@@ -573,6 +603,192 @@ describe('the transport adapters on the Node runtime', () => {
           } finally {
             await transport.close();
             await rm(shortDir, {recursive: true, force: true});
+          }
+        });
+      });
+
+      describe('known Content-Length on streamed bodies and mismatch enforcement (BODY-35, TRANSPORT-11)', () => {
+        const readableOf = bytes =>
+          new ReadableStream({
+            start(controller) {
+              if (bytes.byteLength > 0) controller.enqueue(bytes);
+              controller.close();
+            },
+          });
+
+        const mismatchBody = ({replayable, contentLength, chunks}) => ({
+          kind: replayable ? 'byte-array' : 'stream',
+          mediaType: 'application/octet-stream',
+          contentLength,
+          replayable,
+          async writeTo(sink) {
+            const writer = sink.getWriter();
+            for (const chunk of chunks) {
+              await writer.write(chunk);
+            }
+            await writer.close();
+          },
+        });
+
+        it('sends Content-Length for a >1 MiB byteArrayBody instead of chunked', async () => {
+          const transport = makeTransport();
+          const size = 1_000_001;
+          try {
+            const response = await transport.send(
+              Request.newBuilder()
+                .method('POST')
+                .url(`${origin}/require-content-length`)
+                .body(byteArrayBody(new Uint8Array(size).fill(65)))
+                .build(),
+            );
+            assert.equal(response.status.code, 200);
+            const payload = JSON.parse(await response.text());
+            assert.equal(payload.contentLength, String(size));
+            assert.equal(payload.transferEncoding, undefined);
+            assert.equal(payload.receivedBytes, size);
+          } finally {
+            await transport.close();
+          }
+        });
+
+        it('sends Content-Length for a >1 MiB real fileBody() instead of chunked', async () => {
+          const size = 1_000_001;
+          const bigDir = await mkdtemp(join(tmpdir(), 'dexpace-filebody-big-'));
+          const bigPath = join(bigDir, 'payload.bin');
+          const transport = makeTransport();
+          try {
+            await writeFile(bigPath, fixtureBytes(size));
+            const response = await transport.send(
+              Request.newBuilder()
+                .method('POST')
+                .url(`${origin}/require-content-length`)
+                .body(fileBody(bigPath))
+                .build(),
+            );
+            assert.equal(response.status.code, 200);
+            const payload = JSON.parse(await response.text());
+            assert.equal(payload.contentLength, String(size));
+            assert.equal(payload.transferEncoding, undefined);
+            assert.equal(payload.receivedBytes, size);
+          } finally {
+            await transport.close();
+            await rm(bigDir, {recursive: true, force: true});
+          }
+        });
+
+        it('sends Content-Length for declared-length streamBody (including 0) and drops caller Content-Length', async () => {
+          for (const size of [10, 0]) {
+            const transport = makeTransport();
+            try {
+              const response = await transport.send(
+                Request.newBuilder()
+                  .method('POST')
+                  .url(`${origin}/require-content-length`)
+                  .headers(
+                    Headers.newBuilder().set('Content-Length', '999').build(),
+                  )
+                  .body(
+                    streamBody(
+                      readableOf(new Uint8Array(size).fill(66)),
+                      'application/octet-stream',
+                      size,
+                    ),
+                  )
+                  .build(),
+              );
+              assert.equal(response.status.code, 200);
+              const payload = JSON.parse(await response.text());
+              assert.equal(payload.contentLength, String(size));
+              assert.equal(payload.transferEncoding, undefined);
+              assert.equal(payload.receivedBytes, size);
+            } finally {
+              await transport.close();
+            }
+          }
+
+          const transport = makeTransport();
+          try {
+            const response = await transport.send(
+              Request.newBuilder()
+                .method('POST')
+                .url(`${origin}/require-content-length`)
+                .headers(
+                  Headers.newBuilder().set('Content-Length', '999').build(),
+                )
+                .body(streamBody(readableOf(new Uint8Array(10).fill(67))))
+                .build(),
+            );
+            assert.equal(response.status.code, 411);
+            const payload = JSON.parse(await response.text());
+            assert.equal(payload.contentLength, undefined);
+            assert.equal(payload.receivedBytes, 10);
+          } finally {
+            await transport.close();
+          }
+        });
+
+        it('fails the send when a custom replayable or non-replayable body disagrees with contentLength', async () => {
+          const cases = [
+            ['replayable short', true, 10, [new Uint8Array(5)], 5],
+            ['replayable overrun', true, 10, [new Uint8Array(15)], 15],
+            [
+              'replayable >1 MiB short',
+              true,
+              1_000_001,
+              [new Uint8Array(1_000_000)],
+              1_000_000,
+            ],
+            ['non-replayable short', false, 10, [new Uint8Array(5)], 5],
+            ['non-replayable overrun', false, 10, [new Uint8Array(15)], 15],
+            [
+              'non-replayable straddling overrun',
+              false,
+              10,
+              [new Uint8Array(6), new Uint8Array(6)],
+              12,
+            ],
+            [
+              'non-replayable zero-length overrun',
+              false,
+              0,
+              [new Uint8Array(1)],
+              1,
+            ],
+          ];
+          for (const [
+            label,
+            replayable,
+            declared,
+            chunks,
+            delivered,
+          ] of cases) {
+            const transport = makeTransport();
+            try {
+              await assert.rejects(
+                transport.send(
+                  Request.newBuilder()
+                    .method('POST')
+                    .url(`${origin}/echo`)
+                    .body(
+                      mismatchBody({
+                        replayable,
+                        contentLength: declared,
+                        chunks,
+                      }),
+                    )
+                    .build(),
+                ),
+                error => {
+                  assert.equal(error.name, 'TransportFailureError', label);
+                  assert.ok(error.cause instanceof EndOfStreamError, label);
+                  assert.equal(error.cause.delivered, delivered, label);
+                  assert.equal(error.cause.requested, declared, label);
+                  return true;
+                },
+              );
+            } finally {
+              await transport.close();
+            }
           }
         });
       });

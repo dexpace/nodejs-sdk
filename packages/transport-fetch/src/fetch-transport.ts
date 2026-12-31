@@ -129,7 +129,10 @@ const NO_BODY: PreparedBody = {
   abandon: () => Promise.resolve(),
 };
 
-async function prepareBody(body: Body | undefined): Promise<PreparedBody> {
+async function prepareBody(
+  body: Body | undefined,
+  onProducerError: (error: unknown) => void,
+): Promise<PreparedBody> {
   if (body === undefined) return NO_BODY;
   if (isMaterializable(body, MAX_MATERIALIZED_BODY_BYTES)) {
     try {
@@ -143,7 +146,7 @@ async function prepareBody(body: Body | undefined): Promise<PreparedBody> {
       });
     }
   }
-  const pump = pumpBody(body);
+  const pump = pumpBody(body, {onProducerError});
   return {
     init: pump.readable,
     duplex: 'half',
@@ -160,7 +163,10 @@ function toNativeHeaders(
   const {sent, dropped} = mapOutboundHeaders(
     request.headers,
     FETCH_FORBIDDEN_HEADERS,
-    {bodyDerivedMediaType: request.body?.mediaType},
+    {
+      bodyDerivedMediaType: request.body?.mediaType,
+      bodyDerivedContentLength: request.body?.contentLength,
+    },
   );
   logDrops(dropped);
 
@@ -222,6 +228,19 @@ interface DispatchPlan {
   readonly prepared: PreparedBody;
   /** The forked signal handed to `fetch`; detached by `send` the moment the response is delivered. */
   readonly fork: ForkedSignal;
+  /** The caller/timeout signal, kept apart from `fork.signal` so internal aborts never look like caller aborts. */
+  readonly composed: AbortSignal | undefined;
+  /** The latched producer failure, if the streaming producer failed before dispatch completed. */
+  readonly producerError: () => TransportFailureError | undefined;
+}
+
+function toProducerFailure(error: unknown): TransportFailureError {
+  return new TransportFailureError(
+    error instanceof Error
+      ? error.message
+      : 'request body could not be written',
+    {cause: error},
+  );
 }
 
 class FetchTransport implements Transport {
@@ -251,32 +270,40 @@ class FetchTransport implements Transport {
     );
     if (composed?.aborted) throw abortToSdkError(composed, composed.reason);
 
+    // Headers BEFORE the body, deliberately: `prepareBody` starts a streaming producer eagerly
+    // while `toNativeHeaders` reads getters on `request.body` that may throw.
+    const headers = toNativeHeaders(request, this.#logDrops);
     // Dispatched with a fork the caller cannot reach: cancellation stays live for the whole in-flight
-    // window and goes inert the moment the response is handed over (SEAM-16).
-    const plan: DispatchPlan = {
-      headers: toNativeHeaders(request, this.#logDrops),
-      prepared: await prepareBody(request.body),
-      fork: forkSignal(composed),
+    // window and goes inert the moment the response is delivered (SEAM-16).
+    const fork = forkSignal(composed);
+    let producerFailureError: TransportFailureError | undefined;
+    const onProducerError = (error: unknown): void => {
+      if (composed?.aborted) return;
+      producerFailureError ??= toProducerFailure(error);
+      fork.abort(producerFailureError);
     };
     try {
-      return await this.#exchange(request, plan, composed);
+      const plan: DispatchPlan = {
+        headers,
+        prepared: await prepareBody(request.body, onProducerError),
+        fork,
+        composed,
+        producerError: () => producerFailureError,
+      };
+      return await this.#exchange(request, plan);
     } finally {
-      plan.fork.detach();
+      fork.detach();
     }
   }
 
-  async #exchange(
-    request: Request,
-    plan: DispatchPlan,
-    composed: AbortSignal | undefined,
-  ): Promise<Response> {
+  async #exchange(request: Request, plan: DispatchPlan): Promise<Response> {
     const fetchResponse = await this.#dispatch(request, plan);
 
-    if (composed?.aborted) {
+    if (plan.composed?.aborted) {
       // TRANSPORT-9 / SEAM-30: this response will never reach a caller, so this producer closes it.
       await fetchResponse.body?.cancel().catch(() => undefined);
-      await plan.prepared.abandon(composed.reason);
-      throw abortToSdkError(composed, composed.reason);
+      await plan.prepared.abandon(plan.composed.reason);
+      throw abortToSdkError(plan.composed, plan.composed.reason);
     }
 
     try {
@@ -321,11 +348,19 @@ class FetchTransport implements Transport {
         producerFailure(prepared.done),
       ]);
     } catch (error) {
-      // Read BEFORE the fork is pulled below, or every producer failure would look like a caller
-      // abort and surface as a CancellationError.
-      const abortedByCaller = signal.aborted;
+      // Read BEFORE `abandon` and `fork.abort`: abandoning a live producer causes its writeTo to
+      // reject too, and pulling the fork sets `fork.signal.aborted`.
+      const {composed} = plan;
+      const abortedByCaller = composed?.aborted === true;
+      const failedByProducer = plan.producerError();
       await prepared.abandon(error);
-      if (abortedByCaller) throw abortToSdkError(signal, error);
+      if (abortedByCaller) {
+        throw abortToSdkError(composed, error);
+      }
+      if (failedByProducer !== undefined) {
+        plan.fork.abort(failedByProducer);
+        throw failedByProducer;
+      }
       // TRANSPORT-9: when the producer lost the race, `fetch` is still pending. Nothing awaits it
       // any more, so a response that arrives later would be dropped with its body neither read nor
       // cancelled -- a leaked connection for as long as the pool keeps it. Pulling the fork takes

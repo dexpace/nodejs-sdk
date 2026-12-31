@@ -32,6 +32,11 @@ const NON_ASCII_OR_CONTROL = /[\x00-\x1F\x7F-\uFFFF]/u;
 export interface MapOutboundHeadersOptions {
   /** A media type derived from the request body to use if Content-Type is absent. */
   readonly bodyDerivedMediaType?: string | undefined;
+  /**
+   * A byte length declared by the request body, stamped as `Content-Length` after dropping any
+   * caller-supplied value when it is a non-negative safe integer (BODY-35, TRANSPORT-11).
+   */
+  readonly bodyDerivedContentLength?: number | undefined;
 }
 
 /**
@@ -67,6 +72,13 @@ export function mapOutboundHeaders(
     } catch {
       dropped.push('content-type');
     }
+  }
+  if (
+    opts.bodyDerivedContentLength !== undefined &&
+    Number.isSafeInteger(opts.bodyDerivedContentLength) &&
+    opts.bodyDerivedContentLength >= 0
+  ) {
+    builder.set('Content-Length', String(opts.bodyDerivedContentLength));
   }
   return {sent: builder.build(), dropped};
 }

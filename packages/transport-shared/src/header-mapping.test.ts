@@ -44,6 +44,49 @@ describe('mapOutboundHeaders', () => {
   });
 });
 
+describe('mapOutboundHeaders body-derived Content-Length (BODY-35, TRANSPORT-11)', () => {
+  test('drops caller Content-Length and stamps body-derived length when known', () => {
+    const {sent, dropped} = mapOutboundHeaders(
+      Headers.newBuilder()
+        .set('Content-Length', '999')
+        .set('X-Custom', 'v')
+        .build(),
+      ['content-length', 'host', 'transfer-encoding'],
+      {bodyDerivedContentLength: 42},
+    );
+    expect(sent.get('content-length')).toBe('42');
+    expect(sent.get('x-custom')).toBe('v');
+    expect(dropped).toContain('content-length');
+  });
+
+  test('stamps Content-Length: 0 for a zero-length body', () => {
+    const {sent} = mapOutboundHeaders(
+      Headers.newBuilder().build(),
+      ['content-length'],
+      {bodyDerivedContentLength: 0},
+    );
+    expect(sent.get('content-length')).toBe('0');
+  });
+
+  test('omits Content-Length when body length is unknown or not a non-negative safe integer', () => {
+    for (const length of [
+      -1,
+      -2,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const {sent} = mapOutboundHeaders(
+        Headers.newBuilder().build(),
+        ['content-length'],
+        {bodyDerivedContentLength: length},
+      );
+      expect(sent.get('content-length')).toBeUndefined();
+    }
+  });
+});
+
 describe('mapOutboundHeaders graceful degradation (TRANSPORT-12)', () => {
   test('a value the outbound grammar rejects drops that header only', () => {
     // `addInbound` is the lenient path (HTTP-19) and admits obs-text; the strict outbound `add`
