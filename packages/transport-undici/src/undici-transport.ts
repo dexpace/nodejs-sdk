@@ -2,7 +2,6 @@
 // packages/transport-undici/src/undici-transport.ts
 import {createRequire} from 'node:module';
 import {Readable} from 'node:stream';
-import type {ReadableStream as NodeReadableStream} from 'node:stream/web';
 import {
   CancellationError,
   composeSignal,
@@ -261,6 +260,7 @@ function toUndiciHeaders(
 ): string[] {
   const {sent, dropped} = mapOutboundHeaders(request.headers, forbidden, {
     bodyDerivedMediaType: request.body?.mediaType,
+    bodyDerivedContentLength: request.body?.contentLength,
   });
   const degraded = [...dropped];
   const flat: string[] = [];
@@ -305,8 +305,11 @@ function isNativeCancel(error: unknown): boolean {
  * @param signal - the forked signal the dispatch was given.
  * @returns the error to throw; never returns normally without one.
  */
-function toDispatchError(error: unknown, signal: AbortSignal): Error {
-  if (signal.aborted) return abortToSdkError(signal, error);
+function toDispatchError(
+  error: unknown,
+  signal: AbortSignal | undefined,
+): Error {
+  if (signal?.aborted) return abortToSdkError(signal, error);
   if (isNativeCancel(error)) {
     // TRANSPORT-8: terminal, never retryable -- the dispatcher this send was routed over no longer
     // exists, so a retry over it cannot succeed.
@@ -315,6 +318,15 @@ function toDispatchError(error: unknown, signal: AbortSignal): Error {
     });
   }
   return toDispatchFailure(error, 'undici dispatch failed');
+}
+
+function toProducerFailure(error: unknown): TransportFailureError {
+  return new TransportFailureError(
+    error instanceof Error
+      ? error.message
+      : 'request body could not be written',
+    {cause: error},
+  );
 }
 
 /** What undici accepts as a request body; `undefined` is not one of them, `null` is. */
@@ -327,6 +339,54 @@ interface PreparedBody {
 }
 
 /**
+ * Demand-driven bridge from a web `ReadableStream` to a Node `Readable` for undici's request body.
+ *
+ * Deliberately not `Readable.fromWeb`: Bun 1.3.14's implementation leaks the abort reason as two or
+ * three unhandled rejections whenever the backing web stream errors mid-pull (such as on a
+ * declared-length mismatch or a truncated file body), mirroring the `Readable.toWeb` hazard
+ * {@link toDemandDrivenStream} avoids on the response side.
+ */
+function toNodeReadable(stream: ReadableStream<Uint8Array>): Readable {
+  const reader = stream.getReader();
+  const pullInto = (target: Readable): void => {
+    void reader.read().then(
+      ({done, value}) => {
+        if (target.destroyed) return;
+        if (done) {
+          target.push(null);
+          return;
+        }
+        if (value.byteLength === 0) {
+          pullInto(target);
+          return;
+        }
+        target.push(value);
+      },
+      (error: unknown) => {
+        target.destroy(
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      },
+    );
+  };
+  return new Readable({
+    read() {
+      pullInto(this);
+    },
+    destroy(error, callback) {
+      void reader.cancel(error).then(
+        () => {
+          callback(error);
+        },
+        () => {
+          callback(error);
+        },
+      );
+    },
+  });
+}
+
+/**
  * Prepares one request body for dispatch: buffer it if it is small and replayable, stream it
  * otherwise. Exactly the two decisions the fetch twin makes, in the same order, and deliberately so
  * — there is **no** `kind === 'file'` branch here.
@@ -334,10 +394,7 @@ interface PreparedBody {
  * There was one until 2026-09-05. It handed `createReadStream(path, {start, end})` to undici, which
  * is a genuinely shorter path to the wire — one fewer userspace copy — and it bypassed the
  * descriptor's own `writeTo`, so `@dexpace/body-file`'s `transferred === count` invariant never ran
- * (BODY-13). `content-length` is dropped outbound, so undici framed the body chunked and the wire
- * could not detect the short write either: a file truncated between `stat` and `send` POSTed its
- * remaining bytes and resolved 200, where the fetch transport raised `TransportFailureError`
- * (audit #67 / #81). A file body is now written through `writeTo` like any other, which is what
+ * (BODY-13). A file body is now written through `writeTo` like any other, which is what
  * makes BODY-13 hold on both transports and what the shared conformance row asserts.
  *
  * TRANSPORT-28's SHOULD is not thereby abandoned so much as re-described: no user-space path in
@@ -348,7 +405,10 @@ interface PreparedBody {
  * The zero-count case needs no branch either: `isMaterializable` admits `contentLength === 0`, and
  * `materializeBody` returns an empty buffer without ever opening a read stream.
  */
-async function prepareBody(body: Body | undefined): Promise<PreparedBody> {
+async function prepareBody(
+  body: Body | undefined,
+  onProducerError: (error: unknown) => void,
+): Promise<PreparedBody> {
   if (body === undefined) return {init: null, pump: undefined};
   if (isMaterializable(body, MAX_MATERIALIZED_BODY_BYTES)) {
     try {
@@ -360,9 +420,9 @@ async function prepareBody(body: Body | undefined): Promise<PreparedBody> {
       });
     }
   }
-  const pump = pumpBody(body);
+  const pump = pumpBody(body, {onProducerError});
   return {
-    init: Readable.fromWeb(pump.readable as unknown as NodeReadableStream),
+    init: toNodeReadable(pump.readable),
     pump,
   };
 }
@@ -448,6 +508,10 @@ interface DispatchContext {
   readonly body: UndiciBody;
   /** The forked signal handed to undici; detached by `send` the moment the response is delivered. */
   readonly fork: ForkedSignal;
+  /** The caller/timeout signal, kept apart from `fork.signal` so internal aborts never look like caller aborts. */
+  readonly composed: AbortSignal | undefined;
+  /** The latched producer failure, if the streaming producer failed before dispatch completed. */
+  readonly producerError: () => TransportFailureError | undefined;
 }
 
 /**
@@ -511,26 +575,36 @@ class UndiciTransport implements Transport {
 
     // Headers BEFORE the body, deliberately -- the fetch twin evaluates them in this order too.
     // `prepareBody` starts a streaming producer eagerly, while `toUndiciHeaders` reads
-    // `request.body.mediaType`, a getter on a caller-supplied Body that may throw. Preparing the
-    // body first leaves such a throw with a live producer nobody can abandon, whose own later
-    // rejection then reaches Node's default unhandledRejection policy (TRANSPORT-19, SEAM-30).
+    // `request.body.mediaType` and `request.body.contentLength`, getters on a caller-supplied Body
+    // that may throw. Preparing the body first leaves such a throw with a live producer nobody can
+    // abandon, whose own later rejection then reaches Node's default unhandledRejection policy
+    // (TRANSPORT-19, SEAM-30).
     const headers = toUndiciHeaders(
       request,
       this.#forbiddenHeaders,
       this.#logDrops,
     );
-    const prepared = await prepareBody(request.body);
     // Dispatched with a fork the caller cannot reach: cancellation stays live for the whole in-flight
-    // window and goes inert the moment the response is handed over (SEAM-16).
-    const context: DispatchContext = {
-      headers,
-      body: prepared.init,
-      fork: forkSignal(composed),
+    // window and goes inert the moment the response is delivered (SEAM-16).
+    const fork = forkSignal(composed);
+    let producerFailureError: TransportFailureError | undefined;
+    const onProducerError = (error: unknown): void => {
+      if (composed?.aborted) return;
+      producerFailureError ??= toProducerFailure(error);
+      fork.abort(producerFailureError);
     };
     try {
+      const prepared = await prepareBody(request.body, onProducerError);
+      const context: DispatchContext = {
+        headers,
+        body: prepared.init,
+        fork,
+        composed,
+        producerError: () => producerFailureError,
+      };
       return await this.#exchange(request, context, prepared.pump);
     } finally {
-      context.fork.detach();
+      fork.detach();
     }
   }
 
@@ -540,15 +614,12 @@ class UndiciTransport implements Transport {
     pump: BodyPump | undefined,
   ): Promise<Response> {
     const result = await this.#dispatch(request, context, pump);
-    // The fork, not the caller's signal: it mirrors the source for as long as it stays attached,
-    // which is exactly the in-flight window this check is about.
-    const dispatched = context.fork.signal;
 
-    if (dispatched.aborted) {
+    if (context.composed?.aborted) {
       // TRANSPORT-9 / SEAM-30: this response will never reach a caller, so this producer closes it.
       await result.body.dump().catch(() => undefined);
-      await pump?.abandon(dispatched.reason);
-      throw abortToSdkError(dispatched, dispatched.reason);
+      await pump?.abandon(context.composed.reason);
+      throw abortToSdkError(context.composed, context.composed.reason);
     }
 
     try {
@@ -603,10 +674,20 @@ class UndiciTransport implements Transport {
         producerFailure(pump?.done),
       ]);
     } catch (error) {
-      // Read BEFORE the fork is pulled below, or every producer failure would look like a caller
-      // abort and surface as a CancellationError.
-      const mapped = toDispatchError(error, context.fork.signal);
+      // Read BEFORE `abandon` and `fork.abort`: abandoning a live producer causes its writeTo to
+      // reject too, and pulling the fork sets `fork.signal.aborted`.
+      const {composed} = context;
+      const abortedByCaller = composed?.aborted === true;
+      const failedByProducer = context.producerError();
       await pump?.abandon(error);
+      if (abortedByCaller) {
+        throw abortToSdkError(composed, error);
+      }
+      if (failedByProducer !== undefined) {
+        context.fork.abort(failedByProducer);
+        throw failedByProducer;
+      }
+      const mapped = toDispatchError(error, composed);
       // TRANSPORT-9: when the producer lost the race, undici is still dispatching. Nothing awaits
       // it any more, so a response that arrives later would be dropped with its `BodyReadable`
       // neither read nor destroyed, holding the pooled connection. Pulling the fork takes the

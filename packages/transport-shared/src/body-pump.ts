@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // packages/transport-shared/src/body-pump.ts
-import {TransportFailureError, type Body} from '@dexpace/core';
+import {
+  EndOfStreamError,
+  TransportFailureError,
+  type Body,
+} from '@dexpace/core';
 
 /**
  * A streaming request body in flight: the stream to hand the native client, the producer's own
@@ -18,6 +22,26 @@ export interface BodyPump {
 }
 
 /**
+ * Optional hooks for {@link pumpBody}.
+ *
+ * @internal
+ */
+export interface PumpBodyOptions {
+  /**
+   * Invoked synchronously when the producer fails (and the pump has not been abandoned), before the
+   * underlying stream is aborted. Lets a transport abort its native dispatch signal first so Bun
+   * 1.3.14's `fetch` does not leak an unhandled rejection from an active read on an errored
+   * `ReadableStream`.
+   */
+  readonly onProducerError?: ((error: unknown) => void) | undefined;
+}
+
+/** Whether `contentLength` is a known non-negative byte count (BODY-35). */
+function isKnownContentLength(contentLength: number): boolean {
+  return Number.isSafeInteger(contentLength) && contentLength >= 0;
+}
+
+/**
  * The sink handed to `writeTo`, interposed rather than passing the `TransformStream`'s own writable
  * straight through. Closing belongs to whoever created the stream (BODY-8), and the two conventions
  * in this tree disagree: every `@dexpace/core` body closes the sink it was given, while
@@ -25,15 +49,44 @@ export interface BodyPump {
  * exactly once for both shapes — handing over the raw writable would either double-close (a
  * `TypeError` that surfaces as a failed send) or never close at all (the native client waiting
  * forever on a stream that never ends).
+ *
+ * When `enforceLength` is true, also refuses any chunk that would exceed `declared` before writing
+ * it and verifies the final byte count on completion (BODY-35, HTTP-39/BODY-10), so a custom `Body`
+ * that disagrees with its declared `contentLength` fails consistently on every runtime rather than
+ * hanging or truncating on the wire.
  */
-function interposedSink(
+function createCheckedSink(
   writer: WritableStreamDefaultWriter<Uint8Array>,
-): WritableStream<Uint8Array> {
-  return new WritableStream<Uint8Array>({
-    write: chunk => writer.write(chunk),
+  declared: number,
+  enforceLength: boolean,
+): {
+  readonly sink: WritableStream<Uint8Array>;
+  verifyComplete(): void;
+} {
+  let written = 0;
+  let overrun: EndOfStreamError | undefined;
+  const sink = new WritableStream<Uint8Array>({
+    write(chunk) {
+      if (enforceLength && written + chunk.byteLength > declared) {
+        overrun = new EndOfStreamError(written + chunk.byteLength, declared);
+        throw overrun;
+      }
+      if (chunk.byteLength === 0) return;
+      written += chunk.byteLength;
+      return writer.write(chunk);
+    },
     close: () => undefined,
     abort: () => undefined,
   });
+  return {
+    sink,
+    verifyComplete(): void {
+      if (overrun !== undefined) throw overrun;
+      if (enforceLength && written !== declared) {
+        throw new EndOfStreamError(written, declared);
+      }
+    },
+  };
 }
 
 /**
@@ -43,17 +96,24 @@ function interposedSink(
  * than leave the native client waiting on a stream that never closes.
  *
  * @param body - the body to stream; written exactly once (TRANSPORT-17).
+ * @param options - optional producer hooks.
  * @returns the read end, the producer's settlement, and its teardown.
  *
  * @internal
  */
-export function pumpBody(body: Body): BodyPump {
+export function pumpBody(body: Body, options: PumpBodyOptions = {}): BodyPump {
+  const declared = body.contentLength;
+  const enforceLength = isKnownContentLength(declared);
   const {readable, writable} = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
+  const checked = createCheckedSink(writer, declared, enforceLength);
+  const state = {abandoned: false};
   const done = (async () => {
     try {
-      await body.writeTo(interposedSink(writer));
+      await body.writeTo(checked.sink);
+      checked.verifyComplete();
     } catch (error) {
+      if (!state.abandoned) options.onProducerError?.(error);
       await writer.abort(error).catch(() => undefined);
       throw error;
     }
@@ -63,6 +123,7 @@ export function pumpBody(body: Body): BodyPump {
     readable,
     done,
     abandon: async (cause: unknown) => {
+      state.abandoned = true;
       // `abort` is idempotent, satisfying TRANSPORT-19's idempotent-teardown clause; awaiting the
       // producer with its rejection swallowed guarantees it has unwound before `send()` returns.
       await writer.abort(cause).catch(() => undefined);
@@ -121,6 +182,9 @@ export function producerFailure(
  * `ArrayBufferView<ArrayBuffer>` but not the `ArrayBufferLike`-backed default, which may be a
  * `SharedArrayBuffer`. This always allocates a fresh, non-shared buffer, so it says so.
  *
+ * When `body.contentLength` is a known non-negative safe integer, verifies the written byte count
+ * matches `body.contentLength` and refuses an overrunning chunk before buffering it (BODY-35).
+ *
  * @param body - the body to write.
  * @returns every byte the body produced, in order.
  *
@@ -133,16 +197,27 @@ export async function materializeBody(
   // convention that a chunk passed to `write()` belongs to the sink. Every `Body` in this tree
   // allocates per chunk (`node:fs` read streams included); a producer that wrote views over one
   // reused scratch buffer would need a copy here instead.
+  const declared = body.contentLength;
+  const enforceLength = isKnownContentLength(declared);
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let overrun: EndOfStreamError | undefined;
   await body.writeTo(
     new WritableStream<Uint8Array>({
       write(chunk) {
+        if (enforceLength && total + chunk.byteLength > declared) {
+          overrun = new EndOfStreamError(total + chunk.byteLength, declared);
+          throw overrun;
+        }
         chunks.push(chunk);
         total += chunk.byteLength;
       },
     }),
   );
+  if (overrun !== undefined) throw overrun;
+  if (enforceLength && total !== declared) {
+    throw new EndOfStreamError(total, declared);
+  }
   const merged = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -165,6 +240,8 @@ export async function materializeBody(
  */
 export function isMaterializable(body: Body, maxBytes: number): boolean {
   return (
-    body.replayable && body.contentLength >= 0 && body.contentLength <= maxBytes
+    body.replayable &&
+    isKnownContentLength(body.contentLength) &&
+    body.contentLength <= maxBytes
   );
 }

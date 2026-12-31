@@ -8,6 +8,7 @@ export {
   producerFailure,
   pumpBody,
   type BodyPump,
+  type PumpBodyOptions,
 } from './body-pump.js';
 export {requireValidDefaultTimeoutMs} from './default-timeout.js';
 export {

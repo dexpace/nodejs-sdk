@@ -2,6 +2,7 @@
 // packages/transport-conformance/src/run-suite.ts
 // The single TRANSPORT-N conformance suite, run once per transport package so the two adapters cannot
 // drift. Exercises: TRANSPORT-1..9, TRANSPORT-11..17, TRANSPORT-20..21, TRANSPORT-23..29, BODY-13,
+// BODY-35 (known Content-Length preserved on streamed bodies and enforced against written bytes),
 // RETRY-2 (a permanent misconfiguration is outside the retryable IoError tree),
 // HTTP-35 (a transport-wide default timeout outside AbortSignal.timeout()'s range is refused at the
 // factory),
@@ -27,6 +28,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test';
 import {
+  byteArrayBody,
+  EndOfStreamError,
   getBuildInfo,
   getGlobalLogger,
   Headers,
@@ -34,6 +37,7 @@ import {
   Request,
   RequestOptions,
   setGlobalLogger,
+  streamBody,
   type Body,
   type Logger,
   type Transport,
@@ -1095,6 +1099,241 @@ function registerScopedRows(ctx: SuiteContext): void {
   }
 }
 
+interface RequireContentLengthResponse {
+  readonly status: number;
+  readonly contentLength?: string;
+  readonly transferEncoding?: string;
+  readonly receivedBytes: number;
+}
+
+function readableOf(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (bytes.byteLength > 0) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
+function customMismatchBody(opts: {
+  readonly replayable: boolean;
+  readonly contentLength: number;
+  readonly chunks: readonly Uint8Array[];
+}): Body {
+  return {
+    kind: opts.replayable ? 'byte-array' : 'stream',
+    mediaType: 'application/octet-stream',
+    contentLength: opts.contentLength,
+    replayable: opts.replayable,
+    async writeTo(sink) {
+      const writer = sink.getWriter();
+      for (const chunk of opts.chunks) {
+        await writer.write(chunk);
+      }
+      await writer.close();
+    },
+  };
+}
+
+async function postRequireContentLength(
+  transport: Transport,
+  request: Request,
+): Promise<RequireContentLengthResponse> {
+  const response = await transport.send(request);
+  expect(response.status.code).toBe(200);
+  return JSON.parse(await response.text()) as RequireContentLengthResponse;
+}
+
+function registerKnownLengthStreamRows(ctx: SuiteContext): void {
+  describe('BODY-35, TRANSPORT-11: known Content-Length on streamed bodies', () => {
+    test('a >1 MiB byteArrayBody sends Content-Length instead of chunked', async () => {
+      await withTransport(ctx.makeTransport, async transport => {
+        const size = 1_000_001;
+        const payload = await postRequireContentLength(
+          transport,
+          Request.newBuilder()
+            .method('POST')
+            .url(ctx.url('/require-content-length'))
+            .body(byteArrayBody(new Uint8Array(size).fill(65)))
+            .build(),
+        );
+        expect(payload.contentLength).toBe(String(size));
+        expect(payload.transferEncoding).toBeUndefined();
+        expect(payload.receivedBytes).toBe(size);
+      });
+    });
+
+    test('a >1 MiB file body sends Content-Length instead of chunked', async () => {
+      const size = 1_000_001;
+      await withFixtureFile(size, async path => {
+        await withTransport(ctx.makeTransport, async transport => {
+          const payload = await postRequireContentLength(
+            transport,
+            Request.newBuilder()
+              .method('POST')
+              .url(ctx.url('/require-content-length'))
+              .body(fileBodyFixture(path, {count: size}))
+              .build(),
+          );
+          expect(payload.contentLength).toBe(String(size));
+          expect(payload.transferEncoding).toBeUndefined();
+          expect(payload.receivedBytes).toBe(size);
+        });
+      });
+    });
+
+    test('a single-use streamBody with declared length (including 0) sends Content-Length', async () => {
+      for (const size of [10, 0]) {
+        await withTransport(ctx.makeTransport, async transport => {
+          const payload = await postRequireContentLength(
+            transport,
+            Request.newBuilder()
+              .method('POST')
+              .url(ctx.url('/require-content-length'))
+              .body(
+                streamBody(
+                  readableOf(new Uint8Array(size).fill(66)),
+                  'application/octet-stream',
+                  size,
+                ),
+              )
+              .build(),
+          );
+          expect(payload.contentLength).toBe(String(size));
+          expect(payload.transferEncoding).toBeUndefined();
+          expect(payload.receivedBytes).toBe(size);
+        });
+      }
+    });
+  });
+}
+
+function registerKnownLengthCallerHeaderRows(ctx: SuiteContext): void {
+  describe('BODY-35, TRANSPORT-11: caller Content-Length is dropped before stamping body length', () => {
+    test('a caller-supplied bogus Content-Length is dropped and replaced by body.contentLength', async () => {
+      const dropped = await captureDroppedHeaders(async () => {
+        await withTransport(ctx.makeTransport, async transport => {
+          const payload = await postRequireContentLength(
+            transport,
+            Request.newBuilder()
+              .method('POST')
+              .url(ctx.url('/require-content-length'))
+              .headers(
+                Headers.newBuilder().set('Content-Length', '999').build(),
+              )
+              .body(
+                streamBody(
+                  readableOf(new Uint8Array(10).fill(67)),
+                  'application/octet-stream',
+                  10,
+                ),
+              )
+              .build(),
+          );
+          expect(payload.contentLength).toBe('10');
+          expect(payload.transferEncoding).toBeUndefined();
+          expect(payload.receivedBytes).toBe(10);
+        });
+      });
+      expect(dropped).toContain('content-length');
+    });
+
+    test('an unknown-length streamBody still drops caller Content-Length and streams chunked', async () => {
+      const dropped = await captureDroppedHeaders(async () => {
+        await withTransport(ctx.makeTransport, async transport => {
+          const response = await transport.send(
+            Request.newBuilder()
+              .method('POST')
+              .url(ctx.url('/require-content-length'))
+              .headers(
+                Headers.newBuilder().set('Content-Length', '999').build(),
+              )
+              .body(streamBody(readableOf(new Uint8Array(10).fill(68))))
+              .build(),
+          );
+          expect(response.status.code).toBe(411);
+          const payload = JSON.parse(
+            await response.text(),
+          ) as RequireContentLengthResponse;
+          expect(payload.contentLength).toBeUndefined();
+          expect(payload.receivedBytes).toBe(10);
+        });
+      });
+      expect(dropped).toContain('content-length');
+    });
+  });
+}
+
+function registerKnownLengthRows(ctx: SuiteContext): void {
+  registerKnownLengthStreamRows(ctx);
+  registerKnownLengthCallerHeaderRows(ctx);
+}
+
+function registerLengthMismatchRows(ctx: SuiteContext): void {
+  describe('BODY-35: a body whose written bytes disagree with contentLength fails the send', () => {
+    const cases: readonly (readonly [
+      string,
+      boolean,
+      number,
+      readonly Uint8Array[],
+      number,
+    ])[] = [
+      ['custom replayable short write', true, 10, [new Uint8Array(5)], 5],
+      ['custom replayable overrun', true, 10, [new Uint8Array(15)], 15],
+      [
+        'custom replayable >1 MiB short write',
+        true,
+        1_000_001,
+        [new Uint8Array(1_000_000)],
+        1_000_000,
+      ],
+      ['custom non-replayable short write', false, 10, [new Uint8Array(5)], 5],
+      ['custom non-replayable overrun', false, 10, [new Uint8Array(15)], 15],
+      [
+        'custom non-replayable straddling overrun',
+        false,
+        10,
+        [new Uint8Array(6), new Uint8Array(6)],
+        12,
+      ],
+      [
+        'custom non-replayable zero-length overrun',
+        false,
+        0,
+        [new Uint8Array(1)],
+        1,
+      ],
+    ];
+
+    for (const [label, replayable, declared, chunks, delivered] of cases) {
+      test(`${label} fails with TransportFailureError carrying EndOfStreamError`, async () => {
+        const error = await withTransport(ctx.makeTransport, transport =>
+          rejection(
+            transport.send(
+              Request.newBuilder()
+                .method('POST')
+                .url(ctx.isolatedUrl('/echo-body'))
+                .body(
+                  customMismatchBody({
+                    replayable,
+                    contentLength: declared,
+                    chunks,
+                  }),
+                )
+                .build(),
+            ),
+          ),
+        );
+        expect(error).toMatchObject({name: 'TransportFailureError'});
+        expect((error as Error).cause).toBeInstanceOf(EndOfStreamError);
+        expect(messageChain(error)).toContain(
+          `delivered ${String(delivered)} of ${String(declared)} bytes`,
+        );
+      });
+    }
+  });
+}
+
 /**
  * Registers the whole `TRANSPORT-N` conformance suite against one transport factory.
  *
@@ -1134,6 +1373,8 @@ export function runTransportConformanceSuite(
     registerCancellationRows(ctx);
     registerLifecycleRows(ctx);
     registerHeaderRows(ctx);
+    registerKnownLengthRows(ctx);
+    registerLengthMismatchRows(ctx);
     registerNativeRejectionRows(ctx);
     registerFileBodyRows(ctx);
     registerBodylessRows(ctx);
