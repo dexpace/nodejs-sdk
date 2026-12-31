@@ -22,19 +22,27 @@
 // returns null where Bun's returns a stream, and undici's dispatcher always returns a readable),
 // HTTP-35 (a defaultTimeoutMs AbortSignal.timeout() cannot take is refused at the factory -- Node
 // throws RangeError for two of the values Bun accepts),
-// TRANSPORT-25 (the response body is a lazily-read stream and close releases it), TRANSPORT-29/SEAM-12
-// (concurrent sends), SEAM-16 (an abort after delivery must not close the delivered body).
+// TRANSPORT-25 (the response body is a lazily-read stream, survives GC of the native Response on
+// Node 22+, releases unread sockets when closed or GC'd, and handles mid-pull cancel),
+// TRANSPORT-29/SEAM-12 (concurrent sends), SEAM-16 (an abort after delivery must not close the
+// delivered body).
 import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
 import {createServer} from 'node:http';
 import {after, before, describe, it} from 'node:test';
 import {mkdtemp, rm, truncate, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
+import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
 import {Headers, isIoError, Request, RequestOptions} from '@dexpace/core';
 import {fileBody} from '@dexpace/body-file';
 import {fetchTransport} from '@dexpace/transport-fetch';
 import {undiciTransport} from '@dexpace/transport-undici';
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 /** Long enough that no timeout under test wins the race by luck. */
 const SLOW_RESPONSE_MS = 5_000;
@@ -578,4 +586,297 @@ describe('the transport adapters on the Node runtime', () => {
       });
     });
   }
+
+  describe('fetchTransport unread response body GC lifecycle (TRANSPORT-25)', () => {
+    it('retains the native Response across GC so an unread body delivers every byte', async () => {
+      // Issue #117: on Node 20.20+/22/24, undici's fetch registers a FinalizationRegistry on the
+      // native Response that cancels an unread body when the Response is collected. A cancelled
+      // web stream reads as empty without error, silently turning a 200 payload into 0 bytes.
+      // Spawns `node --expose-gc` on this same Node binary so GC fires deterministically even
+      // though `bun run test:node` runs without `--expose-gc`.
+      const payload = fixtureBytes(64 * 1024);
+      const blobServer = createServer((_req, res) => {
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(payload.byteLength),
+        });
+        res.end(payload);
+      });
+      await new Promise(resolve => {
+        blobServer.listen(0, '127.0.0.1', resolve);
+      });
+      try {
+        const url = `http://127.0.0.1:${blobServer.address().port}/blob`;
+        const script = `
+          import {createHash} from 'node:crypto';
+          import {Request} from '@dexpace/core';
+          import {fetchTransport} from '@dexpace/transport-fetch';
+
+          const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+          const collect = async () => {
+            for (let i = 0; i < 5; i += 1) {
+              globalThis.gc();
+              await new Promise(resolve => setTimeout(resolve, 15));
+            }
+          };
+
+          const transport = fetchTransport();
+          try {
+            const keptResponse = await transport.send(
+              Request.newBuilder().url(process.env.TEST_URL).build(),
+            );
+            await collect();
+            const responseBytes = await keptResponse.bytes();
+
+            const extractBodyOnly = async () => {
+              const response = await transport.send(
+                Request.newBuilder().url(process.env.TEST_URL).build(),
+              );
+              return response.body;
+            };
+            const keptBody = await extractBodyOnly();
+            await collect();
+            const reader = keptBody.getReader();
+            const chunks = [];
+            for (;;) {
+              const {done, value} = await reader.read();
+              if (done) break;
+              chunks.push(value);
+            }
+            reader.releaseLock();
+            const bodyBytes = Buffer.concat(chunks);
+
+            process.stdout.write(JSON.stringify({
+              fromResponse: {
+                status: keptResponse.status.code,
+                length: responseBytes.byteLength,
+                sha: sha(responseBytes),
+              },
+              fromBodyOnly: {
+                length: bodyBytes.byteLength,
+                sha: sha(bodyBytes),
+              },
+            }));
+          } finally {
+            await transport.close();
+          }
+        `;
+        const {stdout} = await execFileAsync(
+          process.execPath,
+          ['--expose-gc', '--input-type=module', '-e', script],
+          {
+            cwd: REPO_ROOT,
+            env: {...process.env, TEST_URL: url},
+            timeout: 15_000,
+          },
+        );
+        const result = JSON.parse(stdout);
+        assert.equal(result.fromResponse.status, 200);
+        assert.equal(result.fromResponse.length, payload.byteLength);
+        assert.equal(result.fromResponse.sha, sha(payload));
+        assert.equal(result.fromBodyOnly.length, payload.byteLength);
+        assert.equal(result.fromBodyOnly.sha, sha(payload));
+      } finally {
+        blobServer.closeAllConnections();
+        await new Promise(resolve => {
+          blobServer.close(resolve);
+        });
+      }
+    });
+
+    it('releases an unread response and its socket when closed or garbage-collected', async () => {
+      // Guards against fixing #117 with a WeakMap from nativeBody -> nativeResponse: while a
+      // server holds an open stream, undici keeps nativeBody strongly reachable, so a WeakMap
+      // pins nativeResponse forever and leaks the socket. An SDK-owned pull stream with
+      // highWaterMark: 0 lets both the wrapper and nativeResponse collect once dropped.
+      const closedIds = new Set();
+      const streamServer = createServer((req, res) => {
+        const parsed = new URL(req.url ?? '/', 'http://localhost');
+        if (parsed.pathname === '/closed') {
+          res.writeHead(200, {'content-type': 'application/json'});
+          res.end(JSON.stringify([...closedIds]));
+          return;
+        }
+        const id = parsed.searchParams.get('id') ?? 'unknown';
+        res.writeHead(200, {'content-type': 'application/octet-stream'});
+        res.write(Buffer.alloc(1024, 0x78));
+        res.on('close', () => {
+          closedIds.add(id);
+        });
+      });
+      await new Promise(resolve => {
+        streamServer.listen(0, '127.0.0.1', resolve);
+      });
+      try {
+        const base = `http://127.0.0.1:${streamServer.address().port}`;
+        const script = `
+          import {get} from 'node:http';
+          import {Request} from '@dexpace/core';
+          import {fetchTransport} from '@dexpace/transport-fetch';
+
+          const readClosed = () =>
+            new Promise((resolve, reject) => {
+              get(process.env.TEST_BASE + '/closed', res => {
+                let raw = '';
+                res.setEncoding('utf8');
+                res.on('data', chunk => {
+                  raw += chunk;
+                });
+                res.on('end', () => resolve(new Set(JSON.parse(raw))));
+              }).on('error', reject);
+            });
+
+          // 1. Runtime-independent non-pinning check: nativeBody stays strongly referenced
+          //    (simulating undici's live socket), while the SDK Response is dropped.
+          const liveNativeBody = new ReadableStream({pull() {}}, {highWaterMark: 0});
+          const makeWeakRef = async () => {
+            const native = new globalThis.Response(liveNativeBody, {status: 200});
+            const weak = new WeakRef(native);
+            const t = fetchTransport({fetch: () => Promise.resolve(native)});
+            await t.send(Request.newBuilder().url('http://127.0.0.1:1/x').build());
+            await t.close();
+            return weak;
+          };
+          const weakNative = await makeWeakRef();
+
+          // 1b. Completed read check: once bytes() finishes, the native Response must be released
+          //     for GC even while the caller still retains the SDK Response for headers/status.
+          const makeCompleted = async () => {
+            const native = new globalThis.Response('finished-body', {status: 200});
+            const weak = new WeakRef(native);
+            const t = fetchTransport({fetch: () => Promise.resolve(native)});
+            const sdkRes = await t.send(Request.newBuilder().url('http://127.0.0.1:1/x').build());
+            const text = await sdkRes.text();
+            await t.close();
+            return {sdkRes, weak, text};
+          };
+          const completed = await makeCompleted();
+
+          // 2. Real HTTP sockets: explicit close(), dropped SDK response, and dropped raw fetch.
+          const transport = fetchTransport();
+          const toClose = await transport.send(
+            Request.newBuilder().url(process.env.TEST_BASE + '/stream?id=sdk-close').build(),
+          );
+          await toClose.close();
+
+          const dropSdk = async () => {
+            await transport.send(
+              Request.newBuilder().url(process.env.TEST_BASE + '/stream?id=sdk-gc').build(),
+            );
+          };
+          const dropRaw = async () => {
+            await fetch(process.env.TEST_BASE + '/stream?id=raw-gc');
+          };
+          await dropSdk();
+          await dropRaw();
+
+          let closed = new Set();
+          for (let i = 0; i < 30; i += 1) {
+            globalThis.gc();
+            await new Promise(resolve => setTimeout(resolve, 25));
+            closed = await readClosed();
+            if (
+              weakNative.deref() === undefined &&
+              completed.weak.deref() === undefined &&
+              closed.has('sdk-close') &&
+              closed.has('sdk-gc') &&
+              closed.has('raw-gc')
+            ) {
+              break;
+            }
+          }
+
+          const output = {
+            nativeCollected: weakNative.deref() === undefined,
+            completedNativeCollected: completed.weak.deref() === undefined,
+            completedStatus: completed.sdkRes.status.code,
+            completedText: completed.text,
+            nativeBodyLocked: liveNativeBody.locked,
+            sdkCloseClosed: closed.has('sdk-close'),
+            sdkGcClosed: closed.has('sdk-gc'),
+            rawGcClosed: closed.has('raw-gc'),
+          };
+          await transport.close();
+          process.stdout.write(JSON.stringify(output));
+        `;
+        const {stdout} = await execFileAsync(
+          process.execPath,
+          ['--expose-gc', '--input-type=module', '-e', script],
+          {
+            cwd: REPO_ROOT,
+            env: {...process.env, TEST_BASE: base},
+            timeout: 15_000,
+          },
+        );
+        const result = JSON.parse(stdout);
+        assert.equal(result.nativeCollected, true);
+        assert.equal(result.completedNativeCollected, true);
+        assert.equal(result.completedStatus, 200);
+        assert.equal(result.completedText, 'finished-body');
+        assert.equal(result.nativeBodyLocked, false);
+        assert.equal(result.sdkCloseClosed, true);
+        // On runtimes whose native fetch finalizes dropped responses (Node 20.20+/22/24),
+        // fetchTransport must release the socket on GC as well rather than pinning it.
+        if (result.rawGcClosed) {
+          assert.equal(result.sdkGcClosed, true);
+        }
+      } finally {
+        streamServer.closeAllConnections();
+        await new Promise(resolve => {
+          streamServer.close(resolve);
+        });
+      }
+    });
+
+    it('cancels an in-flight response body mid-pull without invalid-state errors', async () => {
+      let resolveClosed;
+      const closed = new Promise(resolve => {
+        resolveClosed = resolve;
+      });
+      const dripServer = createServer((_req, res) => {
+        res.writeHead(200, {'content-type': 'text/plain'});
+        res.write('first-chunk');
+        res.on('close', () => {
+          resolveClosed();
+        });
+      });
+      await new Promise(resolve => {
+        dripServer.listen(0, '127.0.0.1', resolve);
+      });
+      const transport = fetchTransport();
+      try {
+        const url = `http://127.0.0.1:${dripServer.address().port}/drip`;
+        const response = await transport.send(
+          Request.newBuilder().url(url).build(),
+        );
+        const reader = response.body.getReader();
+        const first = await reader.read();
+        assert.equal(first.done, false);
+        assert.equal(new TextDecoder().decode(first.value), 'first-chunk');
+
+        // Start a second read that parks inside pull(), then cancel while it is in flight.
+        const pendingRead = reader.read();
+        await reader.cancel('stop-mid-pull');
+        const settled = await pendingRead;
+        assert.equal(settled.done, true);
+        reader.releaseLock();
+
+        await Promise.race([
+          closed,
+          new Promise((_resolve, reject) => {
+            setTimeout(
+              () => reject(new Error('server socket did not close on cancel')),
+              2_000,
+            ).unref();
+          }),
+        ]);
+      } finally {
+        await transport.close();
+        dripServer.closeAllConnections();
+        await new Promise(resolve => {
+          dripServer.close(resolve);
+        });
+      }
+    });
+  });
 });
