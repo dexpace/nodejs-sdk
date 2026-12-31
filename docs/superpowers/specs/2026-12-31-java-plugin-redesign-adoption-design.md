@@ -25,8 +25,8 @@ form, in what order, and what it should leave behind.
 
 **Fix the bugs in [#116](https://github.com/dexpace/nodejs-sdk/issues/116) first.** The empty response bodies
 ([#117](https://github.com/dexpace/nodejs-sdk/issues/117)) and the packaging blocker
-([#130](https://github.com/dexpace/nodejs-sdk/issues/130)) do not depend on anything here. Security findings are reported
-separately, as `SECURITY.md` asks.
+([#130](https://github.com/dexpace/nodejs-sdk/issues/130)) do not depend on anything here. Neither does the small fix that
+stops pagination from sending credentials to another host ([#185](https://github.com/dexpace/nodejs-sdk/issues/185)).
 
 ### What changed from revision 1
 
@@ -61,6 +61,12 @@ was measurable over a local connection.
 
 ### 3.1 Trust
 
+[#197](https://github.com/dexpace/nodejs-sdk/issues/197), which settles
+[#186](https://github.com/dexpace/nodejs-sdk/issues/186), [#187](https://github.com/dexpace/nodejs-sdk/issues/187),
+[#188](https://github.com/dexpace/nodejs-sdk/issues/188), [#189](https://github.com/dexpace/nodejs-sdk/issues/189),
+[#190](https://github.com/dexpace/nodejs-sdk/issues/190), [#194](https://github.com/dexpace/nodejs-sdk/issues/194) and
+[#195](https://github.com/dexpace/nodejs-sdk/issues/195)
+
 The client keeps two kinds of trust apart:
 
 1. **The client's own credentials** go only to origins it lists: `baseUrl` and `trustedOrigins`. Creating a client with `auth`
@@ -82,7 +88,7 @@ Rules:
 - Dropped headers are logged and raised as an event, by name only.
 
 All of these rules except the paginator, query-parameter and response ones were run on the integrated client: 15 of 15 scenarios
-behaved as described. Because trust comes from an explicit list, nothing has to be passed between pages or nested clients, and even
+behaved as described, and they are listed in the issue as acceptance criteria. Because trust comes from an explicit list, nothing has to be passed between pages or nested clients, and even
 a hand-written wrapper around a client is safe.
 
 *Different from Java:* Java trusts the origin of the request, carries it along internally, and strips headers whose names were
@@ -152,7 +158,7 @@ rotates its nonce took 11 sends; with a 401-only hook they took 20.
 ### 3.5 Requests and responses
 
 [#183](https://github.com/dexpace/nodejs-sdk/issues/183), [#165](https://github.com/dexpace/nodejs-sdk/issues/165),
-[#166](https://github.com/dexpace/nodejs-sdk/issues/166)
+[#166](https://github.com/dexpace/nodejs-sdk/issues/166), [#198](https://github.com/dexpace/nodejs-sdk/issues/198)
 
 - `send()` accepts a `Request`, a URL, or a literal: `{method, url, query, headers, json}`. The literal goes through the existing builder,
   so every check still applies. Relative URLs resolve against `baseUrl`.
@@ -164,7 +170,8 @@ rotates its nonce took 11 sends; with a 401-only hook they took 20.
 ### 3.6 Retry
 
 [#122](https://github.com/dexpace/nodejs-sdk/issues/122), [#133](https://github.com/dexpace/nodejs-sdk/issues/133),
-[#140](https://github.com/dexpace/nodejs-sdk/issues/140), [#163](https://github.com/dexpace/nodejs-sdk/issues/163)
+[#140](https://github.com/dexpace/nodejs-sdk/issues/140), [#163](https://github.com/dexpace/nodejs-sdk/issues/163),
+[#196](https://github.com/dexpace/nodejs-sdk/issues/196)
 
 - `maxRetries` everywhere, counted for the whole call rather than per redirect hop.
 - `maxRetryAfterMs`, 60 s by default. A longer server hint returns the response.
@@ -296,11 +303,11 @@ These have to be settled before the first publish:
 | # | Question | Recommendation | Strongest argument against |
 |---|---|---|---|
 | D1 | Ship the new public API before the first publish, on the current engine? | **Yes** | It delays the release, and Java's version is only days old |
-| D2 | Retry a POST that has no idempotency key? | **Only if the server clearly did not process it:** the transport reports that nothing was sent, or the answer is 429. Otherwise require a key or `idempotent: true` on the call | OpenAI, Anthropic and Stripe do retry POST after a 503, against APIs they control |
-| D3 | Off the trusted origins, keep only known-safe headers? | **Yes** | A dropped header can change meaning: a lost `X-Dry-Run` runs for real. The body rule in 3.1 prevents the worst case |
-| D4 | Should the caller's signal cover the response body? | **Yes** | `AbortSignal.timeout()` passed as `signal` would cut off streams, as with `fetch` |
-| D5 | Should HTTP errors throw by default? | **Yes,** with a per-call opt-out, as ky, got and the API SDKs do | `fetch` and today's `send()` return the response |
-| D6 | Must a client with `auth` list its trusted origins? | **Yes** | One more line in the simplest example |
+| D2 | Retry a POST that has no idempotency key? ([#122](https://github.com/dexpace/nodejs-sdk/issues/122)) | **Only if the server clearly did not process it:** the transport reports that nothing was sent, or the answer is 429. Otherwise require a key or `idempotent: true` on the call | OpenAI, Anthropic and Stripe do retry POST after a 503, against APIs they control |
+| D3 | Off the trusted origins, keep only known-safe headers? ([#186](https://github.com/dexpace/nodejs-sdk/issues/186)) | **Yes** | A dropped header can change meaning: a lost `X-Dry-Run` runs for real. The body rule in 3.1 prevents the worst case |
+| D4 | Should the caller's signal cover the response body? ([#121](https://github.com/dexpace/nodejs-sdk/issues/121)) | **Yes** | `AbortSignal.timeout()` passed as `signal` would cut off streams, as with `fetch` |
+| D5 | Should HTTP errors throw by default? ([#198](https://github.com/dexpace/nodejs-sdk/issues/198)) | **Yes,** with a per-call opt-out, as ky, got and the API SDKs do | `fetch` and today's `send()` return the response |
+| D6 | Must a client with `auth` list its trusted origins? ([#197](https://github.com/dexpace/nodejs-sdk/issues/197)) | **Yes** | One more line in the simplest example |
 | D7 | Are Cloudflare Workers and browsers launch targets? ([#131](https://github.com/dexpace/nodejs-sdk/issues/131)) | **Needs your answer** | – |
 | D8 | Raise the Node floor to 22.12? ([#172](https://github.com/dexpace/nodejs-sdk/issues/172)) | **Yes.** Node 20 is past end of life | Drops users still on Node 20 |
 
@@ -314,7 +321,7 @@ These can wait: updating the specification ([#173](https://github.com/dexpace/no
 | Step | Content | Size |
 |---|---|---|
 | 1 | **Repair the safety net:** the assertions that cannot fail ([#177](https://github.com/dexpace/nodejs-sdk/issues/177)) and the Node 22 run ([#178](https://github.com/dexpace/nodejs-sdk/issues/178)) | S |
-| 2 | **Bugs that need no design change**, critical and high first | S each |
+| 2 | **Bugs that need no design change**, critical and high first, including the small security fixes | S each |
 | 3 | **Call and transport layer:** options object, timeouts, live signal, trust check, `execute(request, ctx)` | M |
 | 4 | **Client layer:** `createClient`, plugins, `with()`, authenticators, retry options, request literals, `json()`, events | L |
 | 5 | **Close the surface:** stop exporting stages, `PipelineBuilder`, `Runtime`, steps, contexts, `recovery/`, metrics and global slots. Port the petstore example and rewrite the guides | M |
