@@ -4,10 +4,15 @@
 // always starts from a fresh PipelineBuilder), PIPE-39 (installs exactly the pillars that exist), and
 // jointly with 5b: PIPE-2's "auth executes per redirect hop, not once for the whole call" plus
 // AUTH-29's marker-CONSUMPTION side (5b produced the marker and routed consumption here), OBS-29 +
-// CTX-16 (the preset forwards an instrumentation bundle and an operation name to the built pipeline).
+// CTX-16 (the preset forwards an instrumentation bundle and an operation name to the built pipeline),
+// AUTH-11/AUTH-34/AUTH-36/AUTH-38/RETRY-2/RETRY-4 (a failing TokenProvider is not retried a second
+// time by the enclosing API pipeline's retryStep, while regular API failures still retry normally).
 import {describe, expect, test} from 'bun:test';
+import {HttpStatusError, toHttpError} from '../body/http-status-error.js';
+import type {Clock} from '../config/clock.js';
 import {Request} from '../http/request.js';
 import type {Response} from '../http/response.js';
+import {IoError, TransportFailureError} from '../io/errors.js';
 import {
   createInstrumentationBundle,
   type Span,
@@ -18,10 +23,11 @@ import type {StepDescriptor} from '../pipeline/step.js';
 import {CROSS_ORIGIN_MARKER_HEADER} from '../redirect/cross-origin.js';
 import {REDIRECT_STEP_TYPE} from '../redirect/redirect-step.js';
 import {withRedirect} from '../redirect/strip-marker-step.js';
+import {retryAttempts} from '../retry/attempt-trail.js';
 import {RETRY_STEP_TYPE} from '../retry/retry-step.js';
 import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
 import {AUTH_STEP_TYPE} from './auth-step.js';
-import {createBearerToken} from './credential.js';
+import {createBearerToken, type TokenProvider} from './credential.js';
 import {createAuthDescriptor} from './descriptor.js';
 import {standardResilience, type StandardResilienceOptions} from './preset.js';
 import {createAuthRequirement} from './requirement.js';
@@ -29,6 +35,52 @@ import {LOGGING_STEP_TYPE} from '../observability/logging-step.js';
 
 function aRequest(url = 'https://example.com/start'): Request {
   return Request.newBuilder().url(url).build();
+}
+
+const instantClock: Clock = {
+  now: () => 0,
+  monotonic: () => 0,
+  sleep: () => Promise.resolve(),
+};
+
+async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+function withChallenge(
+  status: number,
+  headerValue: string,
+): {response: Response; cancelCount: () => number} {
+  const base = countingResponse(status);
+  const response = base.response
+    .newBuilder()
+    .headers(
+      base.response.headers
+        .newBuilder()
+        .setInbound('WWW-Authenticate', headerValue)
+        .build(),
+    )
+    .build();
+  return {response, cancelCount: base.cancelCount};
+}
+
+function oauthApiClient(
+  transport: FakeTransport,
+  provider: TokenProvider,
+): ReturnType<typeof standardResilience> {
+  return standardResilience(transport, {
+    retry: {clock: instantClock, random: () => 0},
+    auth: {
+      credentials: {bearer: {provider}},
+      tiers: {client: createAuthDescriptor([createAuthRequirement('OAUTH2')])},
+      clock: instantClock,
+    },
+  });
 }
 
 // `FakeTransport` does not itself set a Location -- 5b's `decide()` reads it off `Response.headers`, so a
@@ -284,5 +336,263 @@ describe('standardResilience instrumentation options (OBS-29, CTX-16)', () => {
       spanNames.filter(name => name === 'http.client.operation'),
     ).toHaveLength(2);
     expect(seen).toBe('GetUser');
+  });
+});
+
+describe('standardResilience does not double-retry a failing token client (issue #184, AUTH-11)', () => {
+  test('a 503 token endpoint retried by a token client makes 3 token requests (not 9) and 0 API requests', async () => {
+    const tokenTransport = new FakeTransport(
+      Array.from({length: 12}, () => countingResponse(503).response),
+    );
+    const apiTransport = new FakeTransport([countingResponse(200).response]);
+    const tokenClient = standardResilience(tokenTransport, {
+      retry: {clock: instantClock, random: () => 0},
+    });
+    let thrownByProvider: HttpStatusError | undefined;
+    const apiClient = oauthApiClient(apiTransport, async () => {
+      const response = await tokenClient.send(
+        aRequest('https://idp.example/token'),
+      );
+      const httpError = await toHttpError(response);
+      if (httpError !== null) {
+        thrownByProvider = httpError;
+        throw httpError;
+      }
+      return createBearerToken('never', 60_000);
+    });
+
+    const caught = await rejectionOf(
+      apiClient.send(aRequest('https://api.example/v1/items')),
+    );
+
+    expect(thrownByProvider).toBeInstanceOf(HttpStatusError);
+    expect(caught).toBe(thrownByProvider);
+    expect((caught as HttpStatusError).status).toBe(503);
+    expect(tokenTransport.sendCount).toBe(3);
+    expect(apiTransport.sendCount).toBe(0);
+    expect(retryAttempts(caught)).toEqual([]);
+  });
+
+  test('a TransportFailureError from the token client makes 3 token requests (not 9) and 0 API requests', async () => {
+    const tokenErrors = Array.from(
+      {length: 12},
+      (_, index) => new TransportFailureError(`idp down #${String(index + 1)}`),
+    );
+    const tokenTransport = new FakeTransport(tokenErrors);
+    const apiTransport = new FakeTransport([countingResponse(200).response]);
+    const tokenClient = standardResilience(tokenTransport, {
+      retry: {clock: instantClock, random: () => 0},
+    });
+    const apiClient = oauthApiClient(apiTransport, async () => {
+      await tokenClient.send(aRequest('https://idp.example/token'));
+      return createBearerToken('never', 60_000);
+    });
+
+    const caught = await rejectionOf(
+      apiClient.send(aRequest('https://api.example/v1/items')),
+    );
+
+    expect(caught).toBe(tokenErrors[2]);
+    expect(tokenTransport.sendCount).toBe(3);
+    expect(apiTransport.sendCount).toBe(0);
+    expect(retryAttempts(caught)).toEqual([]);
+  });
+});
+
+describe('standardResilience treats frozen, sync, timeout, and wrapped TokenProvider errors as terminal (issue #184)', () => {
+  test('a frozen error thrown by TokenProvider is treated as terminal without mutating or throwing', async () => {
+    const frozen503 = new HttpStatusError(503, undefined, undefined);
+    Object.freeze(frozen503);
+    const frozenTransport = new TransportFailureError('frozen idp failure');
+    Object.freeze(frozenTransport);
+    let asyncCalls = 0;
+    let syncCalls = 0;
+    const apiTransport = new FakeTransport([countingResponse(200).response]);
+
+    const asyncClient = oauthApiClient(apiTransport, () => {
+      asyncCalls += 1;
+      return Promise.reject(frozen503);
+    });
+    const syncClient = oauthApiClient(apiTransport, () => {
+      syncCalls += 1;
+      throw frozenTransport;
+    });
+
+    const caughtAsync = await rejectionOf(asyncClient.send(aRequest()));
+    const caughtSync = await rejectionOf(syncClient.send(aRequest()));
+
+    expect(caughtAsync).toBe(frozen503);
+    expect(caughtSync).toBe(frozenTransport);
+    expect(asyncCalls).toBe(1);
+    expect(syncCalls).toBe(1);
+    expect(apiTransport.sendCount).toBe(0);
+  });
+
+  test('a TimeoutError or wrapped IoError thrown by TokenProvider is treated as terminal', async () => {
+    const timeout = new DOMException('token fetch timed out', 'TimeoutError');
+    const wrapped = new Error('idp failure', {
+      cause: new IoError('ECONNRESET'),
+    });
+    let timeoutCalls = 0;
+    let wrappedCalls = 0;
+    const apiTransport = new FakeTransport([countingResponse(200).response]);
+
+    const timeoutClient = oauthApiClient(apiTransport, () => {
+      timeoutCalls += 1;
+      return Promise.reject(timeout);
+    });
+    const wrappedClient = oauthApiClient(apiTransport, () => {
+      wrappedCalls += 1;
+      return Promise.reject(wrapped);
+    });
+
+    expect(await rejectionOf(timeoutClient.send(aRequest()))).toBe(timeout);
+    expect(await rejectionOf(wrappedClient.send(aRequest()))).toBe(wrapped);
+    expect(timeoutCalls).toBe(1);
+    expect(wrappedCalls).toBe(1);
+    expect(apiTransport.sendCount).toBe(0);
+  });
+});
+
+describe('standardResilience 401 forced refresh failure is not retried by the outer retry step (issue #184, AUTH-36)', () => {
+  test('401 forced refresh failing with HttpStatusError(503) makes 3 token requests (not 9)', async () => {
+    const tokenTransport = new FakeTransport(
+      Array.from({length: 12}, () => countingResponse(503).response),
+    );
+    const tokenClient = standardResilience(tokenTransport, {
+      retry: {clock: instantClock, random: () => 0},
+    });
+    const challenge401 = withChallenge(
+      401,
+      'Bearer realm="api", error="invalid_token"',
+    );
+    const apiTransport = new FakeTransport([
+      countingResponse(200).response,
+      challenge401.response,
+      countingResponse(200).response,
+    ]);
+    let providerCalls = 0;
+    let refreshError: HttpStatusError | undefined;
+    const apiClient = oauthApiClient(apiTransport, async () => {
+      providerCalls += 1;
+      if (providerCalls === 1) return createBearerToken('stale-tok', 60_000);
+      const res = await tokenClient.send(aRequest('https://idp.example/token'));
+      const err = await toHttpError(res);
+      if (err !== null) {
+        refreshError = err;
+        throw err;
+      }
+      return createBearerToken('never', 60_000);
+    });
+
+    await apiClient.send(aRequest('https://api.example/v1/prime'));
+    const caught = await rejectionOf(
+      apiClient.send(aRequest('https://api.example/v1/data')),
+    );
+
+    expect(refreshError).toBeInstanceOf(HttpStatusError);
+    expect(caught).toBe(refreshError);
+    expect(tokenTransport.sendCount).toBe(3);
+    expect(apiTransport.sendCount).toBe(2);
+    expect(challenge401.cancelCount()).toBe(1);
+  });
+});
+
+describe('standardResilience 401 forced refresh transport failure is not retried (issue #184, AUTH-36)', () => {
+  test('401 forced refresh failing with TransportFailureError makes 3 token requests (not 9)', async () => {
+    const tokenErrors = Array.from(
+      {length: 12},
+      (_, index) =>
+        new TransportFailureError(`refresh fail #${String(index + 1)}`),
+    );
+    const tokenTransport = new FakeTransport(tokenErrors);
+    const tokenClient = standardResilience(tokenTransport, {
+      retry: {clock: instantClock, random: () => 0},
+    });
+    const challenge401 = withChallenge(
+      401,
+      'Bearer realm="api", error="invalid_token"',
+    );
+    const apiTransport = new FakeTransport([
+      countingResponse(200).response,
+      challenge401.response,
+      countingResponse(200).response,
+    ]);
+    let providerCalls = 0;
+    const apiClient = oauthApiClient(apiTransport, async () => {
+      providerCalls += 1;
+      if (providerCalls === 1) return createBearerToken('stale-tok', 60_000);
+      await tokenClient.send(aRequest('https://idp.example/token'));
+      return createBearerToken('never', 60_000);
+    });
+
+    await apiClient.send(aRequest('https://api.example/v1/prime'));
+    const caught = await rejectionOf(
+      apiClient.send(aRequest('https://api.example/v1/data')),
+    );
+
+    expect(caught).toBe(tokenErrors[2]);
+    expect(tokenTransport.sendCount).toBe(3);
+    expect(apiTransport.sendCount).toBe(2);
+    expect(challenge401.cancelCount()).toBe(1);
+  });
+});
+
+describe('standardResilience coalescing, recovery, and normal API retries (issue #184, AUTH-11/RETRY-2)', () => {
+  test('concurrent callers coalesced onto one failing token fetch neither double-retry nor cache the failure', async () => {
+    const failure = new TransportFailureError('idp temporarily unreachable');
+    let fail = true;
+    let providerCalls = 0;
+    const apiOk = countingResponse(200).response;
+    const apiTransport = new FakeTransport([apiOk]);
+    const apiClient = oauthApiClient(apiTransport, async () => {
+      providerCalls += 1;
+      await Promise.resolve();
+      if (fail) throw failure;
+      return createBearerToken('recovered-tok', 60_000);
+    });
+
+    const [first, second] = await Promise.all([
+      rejectionOf(apiClient.send(aRequest('https://api.example/v1/a'))),
+      rejectionOf(apiClient.send(aRequest('https://api.example/v1/b'))),
+    ]);
+
+    expect(first).toBe(failure);
+    expect(second).toBe(failure);
+    expect(providerCalls).toBe(1);
+    expect(apiTransport.sendCount).toBe(0);
+
+    // AUTH-11: the failure was not cached, so a subsequent call retries the provider and succeeds.
+    fail = false;
+    const recovered = await apiClient.send(
+      aRequest('https://api.example/v1/c'),
+    );
+    expect(recovered).toBe(apiOk);
+    expect(providerCalls).toBe(2);
+    expect(apiTransport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'Bearer recovered-tok',
+    );
+  });
+
+  test('regular API TransportFailureError and 503 responses are STILL retried normally', async () => {
+    const ok = countingResponse(200).response;
+    const apiTransport = new FakeTransport([
+      new TransportFailureError('api socket reset'),
+      countingResponse(503).response,
+      ok,
+    ]);
+    let providerCalls = 0;
+    const apiClient = oauthApiClient(apiTransport, () => {
+      providerCalls += 1;
+      return Promise.resolve(createBearerToken('valid-tok', 60_000));
+    });
+
+    const response = await apiClient.send(
+      aRequest('https://api.example/v1/ok'),
+    );
+
+    expect(response).toBe(ok);
+    expect(apiTransport.sendCount).toBe(3);
+    expect(providerCalls).toBe(1);
   });
 });

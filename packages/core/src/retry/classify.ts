@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/retry/classify.ts
+import {isTokenProviderFailure} from '../auth/token-provider-error.js';
 import {HttpStatusError} from '../body/http-status-error.js';
 import {isIdempotent} from '../http/method.js';
 import type {Request} from '../http/request.js';
@@ -69,6 +70,13 @@ function causeOf(value: unknown): unknown {
  * answer, so a later re-parenting of any leaf under `IoError` changes a test rather than passing
  * silently.
  *
+ * **Token-provider failures short-circuit before the allow-list (issue #184, `docs/deviations.md`).**
+ * A `TokenProvider` typically fetches through its own retrying HTTP client, so a failure it throws
+ * (`HttpStatusError(503)`, `TransportFailureError`, `TimeoutError`, or a wrapper carrying one) has
+ * already run through that client's retry policy. Checking `isTokenProviderFailure(current)` before
+ * the allow-list stops the enclosing API retry step from multiplying retries while preserving the
+ * exact original throwable unwrapped for callers (`AUTH-11`).
+ *
  * @param error - whatever was thrown; any value, not necessarily an `Error`.
  * @param statuses - the CONFIGURED set, authoritative on its own -- it both widens and narrows
  *   relative to `RETRYABLE_STATUSES`, and the built-in classifier is not AND-ed in (RETRY-37).
@@ -84,6 +92,7 @@ export function isRetryableFailure(
   let current = error;
   while (current !== undefined && current !== null && !seen.has(current)) {
     seen.add(current);
+    if (isTokenProviderFailure(current)) return false;
     // RETRY-3: derived from the carried status at classification time, never a stored per-subclass flag.
     if (current instanceof HttpStatusError) return statuses.has(current.status);
     // Deliberately `instanceof IoError`, never `isIoError` -- see the boundary paragraph above.

@@ -27,6 +27,7 @@ import {
   SourceContractViolationError,
   TransportFailureError,
 } from '../io/errors.js';
+import {markTokenProviderFailure} from '../auth/token-provider-error.js';
 import {CancellationError} from '../seams/transport.js';
 import {
   RETRYABLE_STATUSES,
@@ -270,6 +271,48 @@ describe('isRetryableFailure -- cancellation, timeouts, and the allow-list', () 
       false,
     );
     expect(isRetryableFailure(undefined, RETRYABLE_STATUSES)).toBe(false);
+  });
+});
+
+describe('isRetryableFailure -- TokenProvider failures are terminal (issue #184, AUTH-11)', () => {
+  test('a marked HttpStatusError(503) is NOT retryable, while an unmarked one is', () => {
+    const fromProvider = new HttpStatusError(503, undefined, undefined);
+    const fromApi = new HttpStatusError(503, undefined, undefined);
+    markTokenProviderFailure(fromProvider);
+
+    expect(isRetryableFailure(fromProvider, RETRYABLE_STATUSES)).toBe(false);
+    expect(isRetryableFailure(fromApi, RETRYABLE_STATUSES)).toBe(true);
+  });
+
+  test('marked IoError, TransportFailureError, and TimeoutError are NOT retryable', () => {
+    const ioErr = new IoError('idp reset');
+    const transportErr = new TransportFailureError('idp refused');
+    const timeoutErr = new DOMException('idp timed out', 'TimeoutError');
+    markTokenProviderFailure(ioErr);
+    markTokenProviderFailure(transportErr);
+    markTokenProviderFailure(timeoutErr);
+
+    expect(isRetryableFailure(ioErr, RETRYABLE_STATUSES)).toBe(false);
+    expect(isRetryableFailure(transportErr, RETRYABLE_STATUSES)).toBe(false);
+    expect(isRetryableFailure(timeoutErr, RETRYABLE_STATUSES)).toBe(false);
+  });
+
+  test('a marked error wrapping a retryable cause, or wrapped as a cause, is NOT retryable', () => {
+    const providerWrapper = new Error('token fetch failed', {
+      cause: new TransportFailureError('underlying socket reset'),
+    });
+    markTokenProviderFailure(providerWrapper);
+
+    const providerLeaf = new HttpStatusError(503, undefined, undefined);
+    markTokenProviderFailure(providerLeaf);
+    const middlewareWrapper = new Error('pre-auth wrapper', {
+      cause: providerLeaf,
+    });
+
+    expect(isRetryableFailure(providerWrapper, RETRYABLE_STATUSES)).toBe(false);
+    expect(isRetryableFailure(middlewareWrapper, RETRYABLE_STATUSES)).toBe(
+      false,
+    );
   });
 });
 

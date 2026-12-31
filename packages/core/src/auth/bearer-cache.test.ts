@@ -28,6 +28,7 @@ import {
   type TokenProvider,
 } from './credential.js';
 import {AuthResolutionError} from './errors.js';
+import {isTokenProviderFailure} from './token-provider-error.js';
 
 function providerReturning(token: ReturnType<typeof createBearerToken>): {
   provider: TokenProvider;
@@ -682,5 +683,66 @@ describe('BearerTokenCache: evict (AUTH-36)', () => {
 
   test('is a no-op returning undefined when nothing is cached', () => {
     expect(new BearerTokenCache().evict('Bearer anything')).toBeUndefined();
+  });
+});
+
+describe('BearerTokenCache: marks TokenProvider failures without wrapping (issue #184, AUTH-11)', () => {
+  test('marks rejected and synchronously thrown provider errors on stamp() and refreshPostEviction()', async () => {
+    const cache = new BearerTokenCache();
+    const asyncErr = new Error('async idp 503');
+    Object.freeze(asyncErr);
+    const syncErr = new Error('sync idp failure');
+    Object.freeze(syncErr);
+    const postEvictErr = new Error('post-eviction idp failure');
+
+    const caughtAsync = await rejectionOf(
+      cache.stamp(fetchWith(() => Promise.reject(asyncErr), 0, 0)),
+    );
+    const caughtSync = await rejectionOf(
+      cache.stamp(
+        fetchWith(
+          () => {
+            throw syncErr;
+          },
+          0,
+          0,
+        ),
+      ),
+    );
+    const caughtPostEvict = await rejectionOf(
+      cache.refreshPostEviction(
+        fetchWith(() => Promise.reject(postEvictErr), 0, 0),
+      ),
+    );
+
+    expect(caughtAsync).toBe(asyncErr);
+    expect(caughtSync).toBe(syncErr);
+    expect(caughtPostEvict).toBe(postEvictErr);
+    expect(isTokenProviderFailure(caughtAsync)).toBe(true);
+    expect(isTokenProviderFailure(caughtSync)).toBe(true);
+    expect(isTokenProviderFailure(caughtPostEvict)).toBe(true);
+  });
+
+  test('does NOT mark cache-synthesized AuthResolutionError or caller-abort errors', async () => {
+    const cache = new BearerTokenCache();
+    const expiredErr = await rejectionOf(
+      cache.stamp(
+        fetchWith(() => Promise.resolve(createBearerToken('old', -1)), 0, 1000),
+      ),
+    );
+    const controller = new AbortController();
+    controller.abort(new Error('caller cancelled'));
+    const abortErr = await rejectionOf(
+      cache.stamp({
+        provider: unexpectedProvider('already aborted'),
+        marginMs: 0,
+        nowMs: 0,
+        signal: controller.signal,
+      }),
+    );
+
+    expect(expiredErr).toBeInstanceOf(AuthResolutionError);
+    expect(isTokenProviderFailure(expiredErr)).toBe(false);
+    expect(isTokenProviderFailure(abortErr)).toBe(false);
   });
 });
