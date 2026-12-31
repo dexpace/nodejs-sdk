@@ -116,14 +116,17 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     strategy:
-      # Report both versions rather than stopping at the first failure: "broken on the floor" and
-      # "broken on LTS" are different diagnoses and the matrix exists to tell them apart.
+      # Report every version rather than stopping at the first failure: "broken on the floor",
+      # "broken on Node 22", and "broken on current LTS" are different diagnoses and the matrix
+      # exists to tell them apart.
       fail-fast: false
       matrix:
-        # The declared floor AND current LTS, which is the "in addition to current LTS" half of
-        # sdk-design-nodejs/09:52-54 that a floor-only pin left unexercised (checkpoint 5.9).
-        # `lts/*` resolves at run time, so this does not go stale as LTS moves.
-        node: ['20.3.0', 'lts/*']
+        # The declared floor, Node 22 (a still-maintained release line accepted by `engines.node`
+        # whose behavior can diverge from both 20.3 and current LTS), AND current LTS, which is
+        # the "in addition to current LTS" half of sdk-design-nodejs/09:52-54 that a floor-only
+        # pin left unexercised (checkpoint 5.9). `lts/*` resolves at run time, so this does not
+        # go stale as LTS moves.
+        node: ['20.3.0', '22', 'lts/*']
     name: node-conformance (${{ matrix.node }})
     steps:
       - uses: actions/checkout@v4
