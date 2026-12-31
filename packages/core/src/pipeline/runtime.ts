@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/pipeline/runtime.ts
+import {resolveAuthRequirement} from '../auth/resolve.js';
 import {
   createDispatchContext,
   createRequestContext,
@@ -34,6 +35,37 @@ import type {StepDescriptor} from './step.js';
  * request stage) -- and `send()` hands the name to `promoteToRequest` itself, one promotion later.
  */
 type RuntimeContextInit = ContextInit;
+
+/**
+ * Everything an internal send pass carries. Bundled into one record to stay inside `max-params: 3`
+ * while threading `authHandledByOuter` across nested `Runtime` hops (PIPE-26).
+ */
+interface SendInvocation {
+  readonly request: Request;
+  readonly options: RequestOptions | undefined;
+  readonly signal: AbortSignal | undefined;
+  readonly authHandledByOuter: boolean;
+}
+
+/**
+ * Enforces AUTH-4/AUTH-5/AUTH-6 when no `AUTH`-stage step is installed in this pipeline (nor in any
+ * nested `Runtime` transport beneath it).
+ *
+ * Delegates to {@link resolveAuthRequirement} with an empty available-scheme set so tier precedence
+ * (`perCall ?? operation`), `NO_AUTH` allowance, preference-ordered `requiredSchemes`, and the
+ * `AuthResolutionError` payload stay single-sourced with `authStep`.
+ */
+function assertAuthSatisfiableWithoutStep(
+  options: RequestOptions | undefined,
+): void {
+  if (options?.auth === undefined && options?.operationAuth === undefined) {
+    return;
+  }
+  resolveAuthRequirement(
+    {perCall: options.auth, operation: options.operationAuth},
+    new Set(),
+  );
+}
 
 /** The advisory span name, matching what the LOGGING pillar step uses for its per-attempt spans. */
 const OPERATION_SPAN_NAME = 'http.client.operation';
@@ -162,6 +194,8 @@ export class Runtime implements Transport {
   readonly #steps: readonly StepDescriptor[];
   readonly #transport: Transport;
   readonly #contextInit: RuntimeContextInit;
+  readonly #hasOwnAuthStep: boolean;
+  readonly #hasAuthStep: boolean;
 
   private constructor(
     steps: readonly StepDescriptor[],
@@ -175,6 +209,12 @@ export class Runtime implements Transport {
     this.#steps = Object.freeze([...steps]);
     this.#transport = transport;
     this.#contextInit = contextInit;
+    this.#hasOwnAuthStep = steps.some(step => step.stage === 'AUTH');
+    // PIPE-26: a nested `Runtime` stands in as this pipeline's terminal transport, so an AUTH step
+    // owned by an inner runtime still satisfies auth requirements handed to the outer one.
+    this.#hasAuthStep =
+      this.#hasOwnAuthStep ||
+      (transport instanceof Runtime && transport.#hasAuthStep);
   }
 
   static {
@@ -191,12 +231,19 @@ export class Runtime implements Transport {
    * A pipeline with no steps skips both the cursor and the context entirely and dispatches straight to
    * the wrapped transport (PIPE-9).
    *
+   * When neither this pipeline nor any nested `Runtime` transport installs an `AUTH`-stage step, a
+   * call whose effective auth descriptor (`options.auth ?? options.operationAuth`) permits no
+   * anonymous alternative rejects with `AuthResolutionError` before any step or transport runs
+   * (AUTH-6).
+   *
    * @param request - the request to send.
    * @param options - per-call operational overrides, carried unchanged across every re-drive fork and
    *   threaded into each terminal dispatch (PIPE-17).
    * @param signal - the caller's abort signal, threaded to the terminal dispatch. Not observed between
    *   steps in this phase -- see the roadmap's Phase 4c open finding F9.
    * @returns whatever the outermost step returned (PIPE-12).
+   * @throws AuthResolutionError — as a rejected promise — when the call requires authentication and
+   *   no `AUTH`-stage step is installed in this pipeline or a nested `Runtime` transport (AUTH-6).
    *
    * @remarks Opens **one** span for the whole call when the context's instrumentation supplies a
    * tracer and no span is already active — `OBS-29`'s "one tracer instance per logical operation".
@@ -214,9 +261,26 @@ export class Runtime implements Transport {
     options?: RequestOptions,
     signal?: AbortSignal,
   ): Promise<Response> {
+    return this.#send({
+      request,
+      options,
+      signal,
+      authHandledByOuter: false,
+    });
+  }
+
+  async #send(invocation: SendInvocation): Promise<Response> {
+    const {request, options, signal, authHandledByOuter} = invocation;
     if (this.#steps.length === 0) {
+      if (!authHandledByOuter && !this.#hasAuthStep) {
+        assertAuthSatisfiableWithoutStep(options);
+      }
       // PIPE-9: an empty pipeline dispatches directly to the terminal transport, no cursor allocated.
-      return this.#transport.send(request, options, signal);
+      return this.#terminalTransport(authHandledByOuter).send(
+        request,
+        options,
+        signal,
+      );
     }
     // Every async-scoped store this call touches is RE-RUN around the drive rather than entered in
     // place. `runWithSnapshot(captureDiagnosticSnapshot())` re-enters the caller's OWN diagnostic
@@ -233,7 +297,7 @@ export class Runtime implements Transport {
     // (OBS-29's 1:1 binding), and this call's `trace.id`/`span.id` rode into every subsequent
     // application log through any core `Logger` (audit #67 / #80).
     return runWithSnapshot(captureDiagnosticSnapshot(), () =>
-      this.#drive(request, options, signal),
+      this.#drive(invocation),
     );
   }
 
@@ -242,11 +306,8 @@ export class Runtime implements Transport {
    * scoping statement and nothing else: the whole body has to sit inside the `run` callback for the
    * unwind to cover it, and a body that long inline reads as if the callback were optional.
    */
-  async #drive(
-    request: Request,
-    options: RequestOptions | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<Response> {
+  async #drive(invocation: SendInvocation): Promise<Response> {
+    const {request, options, signal, authHandledByOuter} = invocation;
     const dispatchContext = createDispatchContext(this.#contextInit);
     // CTX-16: the operation name this pipeline was built with enters at the request stage and is
     // carried unchanged by every promotion after it.
@@ -257,9 +318,14 @@ export class Runtime implements Transport {
     );
     let currentContext: ExecutionContext = requestContext; // tracks the latest install for the finally below.
     const drive = async (): Promise<Response> => {
+      if (!authHandledByOuter && !this.#hasAuthStep) {
+        assertAuthSatisfiableWithoutStep(options);
+      }
       const cursor = new Cursor({
         steps: this.#steps,
-        transport: this.#transport,
+        transport: this.#terminalTransport(
+          authHandledByOuter || this.#hasOwnAuthStep,
+        ),
         request,
         context: requestContext,
         options,
@@ -289,6 +355,33 @@ export class Runtime implements Transport {
     } finally {
       contextStore.close(currentContext); // always the most recently installed context for this call.
     }
+  }
+
+  /**
+   * The transport this runtime dispatches to innermost. When an enclosing `Runtime` (this one or an
+   * outer caller) already ran an `AUTH`-stage step and the wrapped transport is itself a `Runtime`
+   * without one, forward `authHandledByOuter: true` so the inner runtime does not reject the
+   * already-authenticated call while direct calls to that inner runtime still enforce AUTH-6.
+   */
+  #terminalTransport(authHandled: boolean): Transport {
+    const transport = this.#transport;
+    if (
+      authHandled &&
+      transport instanceof Runtime &&
+      !transport.#hasAuthStep
+    ) {
+      return {
+        send: (req, opts, sig) =>
+          transport.#send({
+            request: req,
+            options: opts,
+            signal: sig,
+            authHandledByOuter: true,
+          }),
+        close: transport.close.bind(transport),
+      };
+    }
+    return transport;
   }
 
   /**

@@ -11,8 +11,15 @@
 // rebuilds), OBS-22/OBS-23 (the caller's active span and diagnostic fields are what they were once
 // send() settles, either way), OBS-29 (one operation span per send, ended exactly once even when end()
 // throws, and a second send gets its own), CTX-11 (a throwing tracerFactory leaks no store entry),
-// CTX-16 (the pipeline's operation name reaches the request context)
+// CTX-16 (the pipeline's operation name reaches the request context), AUTH-4/AUTH-5/AUTH-6 (a pipeline
+// without an AUTH-stage step rejects calls whose effective auth requirement has no anonymous alternative
+// with AuthResolutionError before running any step or transport, while preserving nested Runtime auth)
 import {describe, expect, test} from 'bun:test';
+import {AUTH_STEP_TYPE, authStep} from '../auth/auth-step.js';
+import {ApiKeyCredential} from '../auth/credential.js';
+import {createAuthDescriptor} from '../auth/descriptor.js';
+import {AuthResolutionError} from '../auth/errors.js';
+import {createAuthRequirement} from '../auth/requirement.js';
 import {
   createRequestContext,
   type ExecutionContext,
@@ -35,7 +42,9 @@ import {
   type Span,
   type Tracer,
 } from '../observability/tracing.js';
+import {retryStep} from '../retry/retry-step.js';
 import type {Transport} from '../seams/transport.js';
+import {PipelineBuilder} from './builder.js';
 import {createRuntime, exchangeSource} from './runtime.js';
 import type {Step, StepDescriptor} from './step.js';
 
@@ -588,5 +597,438 @@ describe('store and span hygiene on a failing tracer (CTX-11, OBS-29)', () => {
     expect(thrown).toBe(endFailed);
     expect(ends).toBe(1);
     expect(exceptions).toEqual([endFailed]);
+  });
+});
+
+async function captureRejection(promise: Promise<Response>): Promise<unknown> {
+  return promise.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+}
+
+function apiKeyAuthStep(): StepDescriptor {
+  return authStep({
+    credentials: {
+      apiKey: {credential: new ApiKeyCredential('secret-key')},
+    },
+    tiers: {
+      client: createAuthDescriptor([createAuthRequirement('NO_AUTH')]),
+    },
+  });
+}
+
+describe('Runtime.send auth-requirement guard: empty pipeline (AUTH-6)', () => {
+  test('empty pipeline rejects operationAuth requiring authentication before touching the transport', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const runtime = new PipelineBuilder(transport).build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('OAUTH2')]))
+      .build();
+    const sizeBefore = contextStore.size;
+
+    const thrown = await captureRejection(
+      runtime.send(aRequest('https://api.example.com/secret'), options),
+    );
+
+    expect(thrown).toBeInstanceOf(AuthResolutionError);
+    const error = thrown as AuthResolutionError;
+    expect(error.requiredSchemes).toEqual(['OAUTH2']);
+    expect(error.availableSchemes).toEqual([]);
+    expect(transport.calls.length).toBe(0);
+    expect(contextStore.size).toBe(sizeBefore);
+  });
+
+  test('empty pipeline rejects per-call auth requiring authentication, preserving scheme preference order', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const runtime = new PipelineBuilder(transport).build();
+    const options = RequestOptions.newBuilder()
+      .auth(
+        createAuthDescriptor([
+          createAuthRequirement('DIGEST'),
+          createAuthRequirement('API_KEY'),
+        ]),
+      )
+      .build();
+
+    const thrown = await captureRejection(
+      runtime.send(aRequest('https://api.example.com/secret'), options),
+    );
+
+    expect(thrown).toBeInstanceOf(AuthResolutionError);
+    const error = thrown as AuthResolutionError;
+    expect(error.requiredSchemes).toEqual(['DIGEST', 'API_KEY']);
+    expect(error.availableSchemes).toEqual([]);
+    expect(transport.calls.length).toBe(0);
+  });
+});
+
+describe('Runtime.send auth-requirement guard: non-empty pipeline without AUTH (AUTH-6)', () => {
+  test('non-empty pipeline without an AUTH step rejects before running any step or transport', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    let stepCalls = 0;
+    const probe: StepDescriptor = {
+      type: Symbol('pre-redirect-probe'),
+      stage: 'PRE_REDIRECT',
+      fn: (request, ctx) => {
+        stepCalls += 1;
+        return ctx.next(request);
+      },
+    };
+    const postAuthProbe: StepDescriptor = {
+      type: Symbol('post-auth-probe'),
+      stage: 'POST_AUTH',
+      fn: (request, ctx) => {
+        stepCalls += 1;
+        return ctx.next(request);
+      },
+    };
+    const runtime = new PipelineBuilder(transport)
+      .append(probe)
+      .append(retryStep())
+      .append(postAuthProbe)
+      .build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('OAUTH2')]))
+      .build();
+    const sizeBefore = contextStore.size;
+
+    const thrown = await captureRejection(
+      runtime.send(aRequest('https://api.example.com/secret'), options),
+    );
+
+    expect(thrown).toBeInstanceOf(AuthResolutionError);
+    const error = thrown as AuthResolutionError;
+    expect(error.requiredSchemes).toEqual(['OAUTH2']);
+    expect(error.availableSchemes).toEqual([]);
+    expect(stepCalls).toBe(0);
+    expect(transport.calls.length).toBe(0);
+    expect(contextStore.size).toBe(sizeBefore);
+  });
+
+  test('flattened pipeline with authStep removed rejects required auth', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const withAuth = new PipelineBuilder(transport)
+      .append(passthroughStep())
+      .append(apiKeyAuthStep())
+      .build();
+    const stripped = PipelineBuilder.seedFrom(withAuth, 'flatten')
+      .remove(AUTH_STEP_TYPE)
+      .build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('API_KEY')]))
+      .build();
+
+    const thrown = await captureRejection(
+      stripped.send(aRequest('https://api.example.com/stripped'), options),
+    );
+
+    expect(thrown).toBeInstanceOf(AuthResolutionError);
+    expect(transport.calls.length).toBe(0);
+  });
+});
+
+describe('Runtime.send auth-requirement guard: anonymous and tier precedence (AUTH-4, AUTH-5)', () => {
+  test('proceeds normally when no requirement is declared, NO_AUTH is set, or anonymous is an alternative', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const emptyRuntime = new PipelineBuilder(transport).build();
+    const nonEmptyRuntime = new PipelineBuilder(transport)
+      .append(passthroughStep())
+      .build();
+    const noAuth = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('NO_AUTH')]))
+      .build();
+    const optionalAuth = RequestOptions.newBuilder()
+      .operationAuth(
+        createAuthDescriptor([
+          createAuthRequirement('OAUTH2'),
+          createAuthRequirement('NO_AUTH'),
+        ]),
+      )
+      .build();
+
+    await emptyRuntime.send(aRequest('https://api.example.com/1'));
+    await emptyRuntime.send(
+      aRequest('https://api.example.com/2'),
+      RequestOptions.EMPTY,
+    );
+    await emptyRuntime.send(aRequest('https://api.example.com/3'), noAuth);
+    await emptyRuntime.send(
+      aRequest('https://api.example.com/4'),
+      optionalAuth,
+    );
+    await nonEmptyRuntime.send(aRequest('https://api.example.com/5'), noAuth);
+    await nonEmptyRuntime.send(
+      aRequest('https://api.example.com/6'),
+      optionalAuth,
+    );
+
+    expect(transport.calls.length).toBe(6);
+  });
+
+  test('honors AUTH-4 tier precedence between per-call auth and operationAuth', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const runtime = new PipelineBuilder(transport).build();
+    // perCall NO_AUTH beats operationAuth OAUTH2 -> allowed anonymously.
+    const perCallOptOut = RequestOptions.newBuilder()
+      .auth(createAuthDescriptor([createAuthRequirement('NO_AUTH')]))
+      .operationAuth(createAuthDescriptor([createAuthRequirement('OAUTH2')]))
+      .build();
+    // perCall API_KEY beats operationAuth NO_AUTH -> must reject with API_KEY.
+    const perCallRequired = RequestOptions.newBuilder()
+      .auth(createAuthDescriptor([createAuthRequirement('API_KEY')]))
+      .operationAuth(createAuthDescriptor([createAuthRequirement('NO_AUTH')]))
+      .build();
+
+    const ok = await runtime.send(
+      aRequest('https://api.example.com/opt-out'),
+      perCallOptOut,
+    );
+    expect(ok.status.code).toBe(200);
+    expect(transport.calls.length).toBe(1);
+
+    const thrown = await captureRejection(
+      runtime.send(
+        aRequest('https://api.example.com/required'),
+        perCallRequired,
+      ),
+    );
+    expect(thrown).toBeInstanceOf(AuthResolutionError);
+    expect((thrown as AuthResolutionError).requiredSchemes).toEqual([
+      'API_KEY',
+    ]);
+    expect(transport.calls.length).toBe(1);
+  });
+});
+
+describe('Runtime.send auth-requirement guard: installed AUTH step and operation span (AUTH-6, OBS-29)', () => {
+  test('delegates normally when authStep or a custom AUTH-stage step is installed', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const withBuiltInAuth = new PipelineBuilder(transport)
+      .append(apiKeyAuthStep())
+      .build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('API_KEY')]))
+      .build();
+
+    await withBuiltInAuth.send(aRequest('https://api.example.com/a'), options);
+    expect(transport.calls.length).toBe(1);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'secret-key',
+    );
+
+    let customAuthCalls = 0;
+    const customAuth: StepDescriptor = {
+      type: Symbol('custom-auth'),
+      stage: 'AUTH',
+      fn: (request, ctx) => {
+        customAuthCalls += 1;
+        return ctx.next(request);
+      },
+    };
+    const withCustomAuth = new PipelineBuilder(transport)
+      .append(customAuth)
+      .build();
+
+    await withCustomAuth.send(aRequest('https://api.example.com/b'), options);
+    expect(customAuthCalls).toBe(1);
+    expect(transport.calls.length).toBe(2);
+  });
+
+  test('non-empty pipeline records AuthResolutionError on the operation span and ends it cleanly (OBS-29)', async () => {
+    const {tracer, spans} = recordingTracer();
+    const transport = new RecordingTransport(aResponse(200));
+    let stepRan = false;
+    const probe: StepDescriptor = {
+      type: Symbol('never-reached'),
+      stage: 'PRE_REDIRECT',
+      fn: (request, ctx) => {
+        stepRan = true;
+        return ctx.next(request);
+      },
+    };
+    const runtime = runtimeWith(tracer, transport, [probe]);
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('OAUTH2')]))
+      .build();
+    const sizeBefore = contextStore.size;
+
+    const thrown = await captureRejection(
+      runtime.send(aRequest('https://api.example.com/traced'), options),
+    );
+
+    expect(thrown).toBeInstanceOf(AuthResolutionError);
+    expect(stepRan).toBe(false);
+    expect(transport.calls.length).toBe(0);
+    expect(spans.length).toBe(1);
+    expect(spans[0]?.ended).toBe(1);
+    expect(spans[0]?.exceptions).toEqual([thrown]);
+    expect(getActiveSpan()).toBe(NOOP_SPAN);
+    expect(contextStore.size).toBe(sizeBefore);
+  });
+});
+
+describe('Runtime.send auth-requirement guard: nested outer without AUTH (PIPE-26, AUTH-6)', () => {
+  test('outer pipeline without AUTH delegates cleanly when nested inner Runtime has an AUTH step', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const inner = new PipelineBuilder(transport)
+      .append(apiKeyAuthStep())
+      .build();
+    const outerNonEmpty = PipelineBuilder.seedFrom(inner, 'nest')
+      .append(passthroughStep())
+      .build();
+    const outerEmpty = PipelineBuilder.seedFrom(inner, 'nest').build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('API_KEY')]))
+      .build();
+
+    await outerNonEmpty.send(aRequest('https://api.example.com/1'), options);
+    await outerEmpty.send(aRequest('https://api.example.com/2'), options);
+
+    expect(transport.calls.length).toBe(2);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'secret-key',
+    );
+    expect(transport.calls[1]?.request.headers.get('Authorization')).toBe(
+      'secret-key',
+    );
+  });
+
+  test('outer pipeline without AUTH nested over inner Runtime without AUTH fails before any step runs', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    let stepCalls = 0;
+    const countStep = (label: string): StepDescriptor => ({
+      type: Symbol(label),
+      stage: 'PRE_LOGGING',
+      fn: (request, ctx) => {
+        stepCalls += 1;
+        return ctx.next(request);
+      },
+    });
+    const inner = new PipelineBuilder(transport)
+      .append(countStep('inner'))
+      .build();
+    const outer = PipelineBuilder.seedFrom(inner, 'nest')
+      .append(countStep('outer'))
+      .build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('OAUTH2')]))
+      .build();
+
+    const thrown = await captureRejection(
+      outer.send(aRequest('https://api.example.com/nested-no-auth'), options),
+    );
+
+    expect(thrown).toBeInstanceOf(AuthResolutionError);
+    expect(stepCalls).toBe(0);
+    expect(transport.calls.length).toBe(0);
+  });
+});
+
+describe('Runtime.send auth-requirement guard: nested outer WITH AUTH (PIPE-26, AUTH-6)', () => {
+  test('outer pipeline WITH AUTH nested over inner Runtime without AUTH succeeds, while direct inner.send still rejects', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const inner = new PipelineBuilder(transport)
+      .append(passthroughStep())
+      .build();
+    const middleEmpty = PipelineBuilder.seedFrom(inner, 'nest').build();
+    const outer = PipelineBuilder.seedFrom(middleEmpty, 'nest')
+      .append(apiKeyAuthStep())
+      .build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('API_KEY')]))
+      .build();
+
+    const response = await outer.send(
+      aRequest('https://api.example.com/outer-auth'),
+      options,
+    );
+    expect(response.status.code).toBe(200);
+    expect(transport.calls.length).toBe(1);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'secret-key',
+    );
+    expect(transport.calls[0]?.options).toBe(options);
+
+    // Calling the inner runtime directly without the outer AUTH step MUST still reject.
+    const directFailure = await captureRejection(
+      inner.send(aRequest('https://api.example.com/direct-inner'), options),
+    );
+    expect(directFailure).toBeInstanceOf(AuthResolutionError);
+    expect(transport.calls.length).toBe(1);
+  });
+
+  test('outer WITH AUTH forwards auth-handled state through a non-empty middle Runtime without AUTH', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const order: string[] = [];
+    const tagStep = (label: string): StepDescriptor => ({
+      type: Symbol(label),
+      stage: 'PRE_LOGGING',
+      fn: (request, ctx) => {
+        order.push(label);
+        return ctx.next(request);
+      },
+    });
+    const inner = new PipelineBuilder(transport)
+      .append(tagStep('inner'))
+      .build();
+    const middle = PipelineBuilder.seedFrom(inner, 'nest')
+      .append(tagStep('middle'))
+      .build();
+    const outer = PipelineBuilder.seedFrom(middle, 'nest')
+      .append(apiKeyAuthStep())
+      .build();
+    const options = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('API_KEY')]))
+      .build();
+
+    const response = await outer.send(
+      aRequest('https://api.example.com/three-layer'),
+      options,
+    );
+    expect(response.status.code).toBe(200);
+    expect(order).toEqual(['middle', 'inner']);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'secret-key',
+    );
+  });
+});
+
+describe('Runtime.send auth-requirement guard: side-client isolation (AUTH-6)', () => {
+  test('an independent no-auth Runtime invoked inside an AUTH step still rejects required auth', async () => {
+    const outerTransport = new RecordingTransport(aResponse(200));
+    const sideTransport = new RecordingTransport(aResponse(200));
+    const sideRuntime = new PipelineBuilder(sideTransport).build();
+    const sideOptions = RequestOptions.newBuilder()
+      .operationAuth(createAuthDescriptor([createAuthRequirement('OAUTH2')]))
+      .build();
+    let sideError: unknown;
+    const customAuth: StepDescriptor = {
+      type: Symbol('auth-calling-side-client'),
+      stage: 'AUTH',
+      fn: async (request, ctx) => {
+        sideError = await captureRejection(
+          sideRuntime.send(
+            aRequest('https://idp.example.com/token'),
+            sideOptions,
+          ),
+        );
+        return ctx.next(request);
+      },
+    };
+    const outer = new PipelineBuilder(outerTransport)
+      .append(customAuth)
+      .build();
+
+    await outer.send(
+      aRequest('https://api.example.com/resource'),
+      RequestOptions.newBuilder()
+        .operationAuth(createAuthDescriptor([createAuthRequirement('OAUTH2')]))
+        .build(),
+    );
+
+    expect(sideError).toBeInstanceOf(AuthResolutionError);
+    expect(sideTransport.calls.length).toBe(0);
+    expect(outerTransport.calls.length).toBe(1);
   });
 });
