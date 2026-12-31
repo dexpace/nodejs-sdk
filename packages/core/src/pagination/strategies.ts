@@ -20,8 +20,11 @@ function withUrl(template: Request, url: URL): Request {
  * couple pagination to a wire format it has no business knowing about. A caller using `@dexpace/codec-json`
  * simply closes over it inside `extract`.
  *
- * A `null` **or empty** cursor ends the stream — both, because a server returning `""` for "no more pages" is
- * common enough that treating it as a real cursor produces an infinite walk.
+ * A `null`, `undefined`, **or empty** cursor ends the stream — both `null`/`undefined` and `""`, because a
+ * server returning `""` for "no more pages" is common enough that treating it as a real cursor produces an
+ * infinite walk. The `cursor` key itself is required so that a misspelt property name (such as `nextCursor`)
+ * fails at compile time instead of silently stopping after page 1; terminal pages pass `cursor: null` or
+ * `cursor: undefined` explicitly.
  *
  * @throws UrlConstructionError from `parse` when the cursor the server sent, or `parameterName`, carries an
  * unpaired surrogate: such a string has no UTF-8 form and so no percent-encoded form either (PAGE-22). The
@@ -30,9 +33,10 @@ function withUrl(template: Request, url: URL): Request {
  * @public
  */
 export function cursorStrategy<T>(init: {
-  extract: (
-    response: Response,
-  ) => Promise<{items: readonly T[]; cursor?: string | null | undefined}>;
+  extract: (response: Response) => Promise<{
+    readonly items: readonly T[];
+    readonly cursor: string | null | undefined;
+  }>;
   parameterName?: string | undefined;
 }): PaginationStrategy<T> {
   const parameterName = init.parameterName ?? 'cursor';

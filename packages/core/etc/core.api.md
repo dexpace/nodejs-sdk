@@ -290,8 +290,8 @@ export class CursorAlreadyAdvancedError extends DexpaceError {
 // @public
 export function cursorStrategy<T>(init: {
     extract: (response: Response_2) => Promise<{
-        items: readonly T[];
-        cursor?: string | null | undefined;
+        readonly items: readonly T[];
+        readonly cursor: string | null | undefined;
     }>;
     parameterName?: string | undefined;
 }): PaginationStrategy<T>;

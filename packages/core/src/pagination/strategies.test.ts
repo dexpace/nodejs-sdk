@@ -78,8 +78,7 @@ test.each([null, '', undefined])(
   'a %p cursor ends the stream (PAGE-16)',
   async cursor => {
     const strategy = cursorStrategy<string>({
-      extract: () =>
-        Promise.resolve({items: ['a'], cursor: cursor as string | null}),
+      extract: () => Promise.resolve({items: ['a'], cursor}),
     });
     const info = await strategy.parse(
       response({}),
@@ -89,6 +88,75 @@ test.each([null, '', undefined])(
     expect(info.items).toEqual(['a']);
   },
 );
+
+test('explicit cursor values compile with inferred T and behave as expected (PAGE-16, #181)', async () => {
+  const withUndefined = cursorStrategy({
+    extract: () => Promise.resolve({items: [1, 2], cursor: undefined}),
+  });
+  const withNull = cursorStrategy({
+    extract: () => Promise.resolve({items: [1, 2], cursor: null}),
+  });
+  const withEmpty = cursorStrategy({
+    extract: () => Promise.resolve({items: [1, 2], cursor: ''}),
+  });
+  const withValue = cursorStrategy({
+    extract: () => Promise.resolve({items: [1, 2], cursor: 'c2'}),
+  });
+
+  const endUndefined = await withUndefined.parse(
+    response({}),
+    template('https://api.test/items'),
+  );
+  const endNull = await withNull.parse(
+    response({}),
+    template('https://api.test/items'),
+  );
+  const endEmpty = await withEmpty.parse(
+    response({}),
+    template('https://api.test/items'),
+  );
+  const nextPage = await withValue.parse(
+    response({}),
+    template('https://api.test/items'),
+  );
+
+  expect(endUndefined.items).toEqual([1, 2]);
+  expect(endUndefined.nextRequest).toBeUndefined();
+  expect(endNull.items).toEqual([1, 2]);
+  expect(endNull.nextRequest).toBeUndefined();
+  expect(endEmpty.items).toEqual([1, 2]);
+  expect(endEmpty.nextRequest).toBeUndefined();
+  expect(nextPage.items).toEqual([1, 2]);
+  expect(nextPage.nextRequest?.url.search).toBe('?cursor=c2');
+});
+
+test('omitting or misspelling cursor in cursorStrategy is a compile-time error (#181)', () => {
+  // The assertions are the @ts-expect-error directives themselves — `bun run typecheck` fails if any
+  // of these stops producing a TypeScript error.
+  const _omittedInferred = cursorStrategy({
+    // @ts-expect-error -- cursor is required; omitting it on a terminal page must not compile (#181)
+    extract: () => Promise.resolve({items: [1, 2]}),
+  });
+  const _omittedExplicit = cursorStrategy<number>({
+    // @ts-expect-error -- cursor is required even with an explicit item type argument (#181)
+    extract: () => Promise.resolve({items: [1, 2]}),
+  });
+  const _misspeltViaVariable = cursorStrategy({
+    // @ts-expect-error -- a misspelt key (nextCursor) returned via a variable bypasses excess-property checks and must still fail (#181)
+    extract: async res => {
+      await res.text();
+      const page = {items: [1, 2], nextCursor: 'c2'};
+      return page;
+    },
+  });
+  const _misspeltPromise = cursorStrategy<number>({
+    // @ts-expect-error -- a misspelt key (nextCursor) returned via Promise.resolve must not compile (#181)
+    extract: () => {
+      const page = {items: [1, 2], nextCursor: 'c2'};
+      return Promise.resolve(page);
+    },
+  });
+});
 
 // ---- page number (PAGE-17) ----
 
