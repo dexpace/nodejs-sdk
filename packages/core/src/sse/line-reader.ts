@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/sse/line-reader.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 import type {BufferedSource} from '../io/buffered-source.js';
 import {invariant} from '../invariant.js';
 
@@ -15,6 +15,9 @@ export const SSE_END: unique symbol = Symbol('sse-end-of-stream');
  * @public
  */
 export class SseLineTooLongError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.SseLineTooLongError');
+  }
   /** The configured cap, as a field so a log aggregator indexes it without parsing the message. */
   readonly limitBytes: number;
 

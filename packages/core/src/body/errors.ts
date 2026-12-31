@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/body/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * A single-use body's second write (BODY-3). `bodyKind` names which Body variant refused the write.
@@ -18,6 +18,10 @@ import {DexpaceError} from '../http/errors.js';
  * @public
  */
 export class ConsumedBodyError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.ConsumedBodyError');
+  }
+
   /** The `Body.kind` of the variant that refused the write. */
   readonly bodyKind: string;
 
@@ -36,6 +40,10 @@ export class ConsumedBodyError extends DexpaceError {
  * @public
  */
 export class MultipartBoundaryError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.MultipartBoundaryError');
+  }
+
   /** The rejected boundary, exactly as supplied. */
   readonly boundary: string;
 
@@ -53,6 +61,10 @@ export class MultipartBoundaryError extends DexpaceError {
  * @public
  */
 export class FormBodyValidationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.FormBodyValidationError');
+  }
+
   /** The form field name whose value could not be rendered. */
   readonly field: string;
 
@@ -87,6 +99,10 @@ export class FormBodyValidationError extends DexpaceError {
  * @public
  */
 export class HttpStatusValidationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.HttpStatusValidationError');
+  }
+
   /** The rejected status value, exactly as supplied. */
   readonly status: number;
 

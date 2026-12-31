@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/auth/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * AUTH-6 (the selected tier lists no satisfiable scheme) and AUTH-35 (a `TokenProvider` returned
@@ -24,6 +24,10 @@ import {DexpaceError} from '../http/errors.js';
  * @public
  */
 export class AuthResolutionError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.AuthResolutionError');
+  }
+
   /** The selected tier's schemes, in declared preference order. Absent on the AUTH-35 path. */
   readonly requiredSchemes: readonly string[] | undefined;
   /** The schemes a credential was actually configured for. Absent on the AUTH-35 path. */
@@ -85,6 +89,9 @@ export class AuthResolutionError extends DexpaceError {
  * @public
  */
 export class PlaintextCredentialError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.PlaintextCredentialError');
+  }
   /** The concrete step that refused, as AUTH-28 requires the error to name. */
   readonly stepName: string;
   /** The resolved auth scheme whose credential would have been stamped. */

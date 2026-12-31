@@ -33,8 +33,8 @@ export interface ClientIdentitySettings {
   readonly mode?: 'append' | 'replace' | undefined;
 }
 
-/** Identity for pipeline anchoring; a fresh symbol per module, not per call. */
-const CLIENT_IDENTITY_STEP_TYPE = Symbol('dexpace.client-identity');
+/** Stable cross-copy identity for pipeline anchoring (RECOV-33/PIPE-18). */
+const CLIENT_IDENTITY_STEP_TYPE = Symbol.for('dexpace.client-identity');
 
 /**
  * RECOV-33's Append composition: the token line joins onto the FIRST existing value, and an empty

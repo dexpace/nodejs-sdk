@@ -89,3 +89,60 @@ describe('TransportFailureError (TRANSPORT-20)', () => {
     expect(error.cause).toBe(cause);
   });
 });
+
+function defineBrands(
+  ctor: {prototype: object},
+  keys: readonly string[],
+): void {
+  for (const key of keys) {
+    Object.defineProperty(ctor.prototype, Symbol.for(key), {value: true});
+  }
+}
+
+describe('IoError cross-copy branding', () => {
+  test('matches cross-copy prototype brands while keeping superclass and 2-level boundaries exact', () => {
+    class ForeignTransportFailure extends Error {}
+    defineBrands(ForeignTransportFailure, [
+      'dexpace.error.DexpaceError',
+      'dexpace.error.IoError',
+      'dexpace.error.TransportFailureError',
+    ]);
+    const foreignTfe = new ForeignTransportFailure('reset');
+    expect(foreignTfe instanceof TransportFailureError).toBe(true);
+    expect(foreignTfe instanceof IoError).toBe(true);
+    expect(foreignTfe instanceof DexpaceError).toBe(true);
+    expect(isIoError(foreignTfe)).toBe(true);
+
+    class ForeignIoError extends Error {}
+    defineBrands(ForeignIoError, [
+      'dexpace.error.DexpaceError',
+      'dexpace.error.IoError',
+    ]);
+    const foreignIo = new ForeignIoError('io');
+    expect(foreignIo instanceof IoError).toBe(true);
+    expect(foreignIo instanceof TransportFailureError).toBe(false);
+    expect(isIoError(foreignIo)).toBe(true);
+
+    class ForeignEndOfStream extends Error {}
+    defineBrands(ForeignEndOfStream, [
+      'dexpace.error.DexpaceError',
+      'dexpace.error.EndOfStreamError',
+    ]);
+    const foreignEos = new ForeignEndOfStream('eof');
+    expect(foreignEos instanceof EndOfStreamError).toBe(true);
+    expect(foreignEos instanceof IoError).toBe(false);
+    expect(isIoError(foreignEos)).toBe(true);
+  });
+
+  test('preserves instanceof for user subclasses of IoError without false positives', () => {
+    class UserIoSubclass extends IoError {}
+    const userErr = new UserIoSubclass('custom');
+    expect(userErr instanceof UserIoSubclass).toBe(true);
+    expect(userErr instanceof IoError).toBe(true);
+    expect(userErr instanceof TransportFailureError).toBe(false);
+    expect(new IoError('plain') instanceof UserIoSubclass).toBe(false);
+    expect(new TransportFailureError('tfe') instanceof UserIoSubclass).toBe(
+      false,
+    );
+  });
+});

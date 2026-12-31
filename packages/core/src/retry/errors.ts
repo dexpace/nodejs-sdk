@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/retry/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * A response the retry engine DISCARDED whose status is outside HTTP-11's 400-599 error band.
@@ -25,6 +25,9 @@ import {DexpaceError} from '../http/errors.js';
  * @public
  */
 export class RetryDiscardedResponseError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.RetryDiscardedResponseError');
+  }
   /**
    * The discarded response's status code, outside 400-599 by construction.
    *

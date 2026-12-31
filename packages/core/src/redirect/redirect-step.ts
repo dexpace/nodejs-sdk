@@ -17,7 +17,7 @@ import {getGlobalLogger} from '../observability/logger.js';
 import {redactHeaderValue, redactUrl} from '../observability/redaction.js';
 
 /** Stable identity for pillar-slot occupancy and anchor matching (PIPE-6/PIPE-18). @internal */
-export const REDIRECT_STEP_TYPE: unique symbol = Symbol('dexpace.redirect');
+export const REDIRECT_STEP_TYPE: unique symbol = Symbol.for('dexpace.redirect');
 
 /**
  * REDIR-22(b): if deciding or building the follow-up throws, the current response MUST be closed before

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/pipeline/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 import type {Stage} from './stage.js';
 
 /**
@@ -9,6 +9,10 @@ import type {Stage} from './stage.js';
  * @public
  */
 export class PillarCollisionError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.PillarCollisionError');
+  }
+
   /** The pillar stage that was already occupied. */
   readonly stage: Stage;
   /** The step type already installed there. */
@@ -42,6 +46,10 @@ export class PillarCollisionError extends DexpaceError {
  * @public
  */
 export class AnchorNotFoundError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.AnchorNotFoundError');
+  }
+
   /** The step type named as the anchor, which no installed step carries. */
   readonly anchorType: symbol;
   /** The builder operation that failed -- `insertAfter`, `insertBefore` or `replace`. */
@@ -65,6 +73,10 @@ export class AnchorNotFoundError extends DexpaceError {
  * @public
  */
 export class CrossStageEditError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.CrossStageEditError');
+  }
+
   /** The stage the anchor step occupies. */
   readonly anchorStage: Stage;
   /** The stage the incoming descriptor declares, which differs from the anchor's. */
@@ -90,6 +102,10 @@ export class CrossStageEditError extends DexpaceError {
  * @public
  */
 export class CursorAlreadyAdvancedError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.CursorAlreadyAdvancedError');
+  }
+
   /** The stage of the step that reused its continuation. */
   readonly stage: Stage;
 
@@ -108,6 +124,10 @@ export class CursorAlreadyAdvancedError extends DexpaceError {
  * @public
  */
 export class ReservedStageError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.ReservedStageError');
+  }
+
   /** The builder operation that tried to write to the reserved SEND stage. */
   readonly operation: string;
 

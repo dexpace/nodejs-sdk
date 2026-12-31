@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/pagination/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * A misuse or precondition failure of the pagination engine: a non-positive page cap at construction
@@ -12,6 +12,10 @@ import {DexpaceError} from '../http/errors.js';
  * @public
  */
 export class PaginationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.PaginationError');
+  }
+
   // bun's coverage tool never marks a bodiless subclass's implicit constructor as covered
   // (undercounts function coverage); an explicit forwarding constructor is instrumented
   // correctly and keeps the file above the 80% function-coverage floor without changing behavior.

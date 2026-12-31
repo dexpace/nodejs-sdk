@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/redirect/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 import {redactUrl} from '../observability/redaction.js';
 
 // Both messages below interpolate `redactUrl(...)`, never the raw URL -- XCUT-19(a)/(b) and
@@ -27,6 +27,10 @@ import {redactUrl} from '../observability/redaction.js';
  * @public
  */
 export class NonReplayableBodyError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.NonReplayableBodyError');
+  }
+
   /**
    * The redirect target that would have received the re-send, **raw and unredacted**.
    *
@@ -65,6 +69,9 @@ export class NonReplayableBodyError extends DexpaceError {
  * @public
  */
 export class SchemeDowngradeError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.SchemeDowngradeError');
+  }
   /**
    * The current hop's request URL -- the HTTPS side of the rejected transition, **raw and
    * unredacted**. The `message` carries the redacted form.

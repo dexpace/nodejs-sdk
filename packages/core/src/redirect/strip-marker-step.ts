@@ -7,7 +7,7 @@ import {redirectStep} from './redirect-step.js';
 import type {RedirectSettings} from './settings.js';
 
 /** Stable identity for anchor matching (PIPE-18). @internal */
-export const STRIP_MARKER_STEP_TYPE: unique symbol = Symbol(
+export const STRIP_MARKER_STEP_TYPE: unique symbol = Symbol.for(
   'dexpace.redirect.strip-marker',
 );
 

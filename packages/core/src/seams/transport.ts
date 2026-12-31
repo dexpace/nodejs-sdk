@@ -3,7 +3,7 @@
 import type {Request} from '../http/request.js';
 import type {Response} from '../http/response.js';
 import type {RequestOptions} from '../http/request-options.js';
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * The single async HTTP transport seam — SEAM-11 (sync) and SEAM-16 (async) collapse into one
@@ -133,6 +133,9 @@ export function isTimeoutSignal(signal: AbortSignal): boolean {
  * @public
  */
 export class CancellationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.CancellationError');
+  }
   /**
    * Forwards to {@link DexpaceError} unchanged.
    *
