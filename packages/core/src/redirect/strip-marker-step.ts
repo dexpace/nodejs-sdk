@@ -59,14 +59,15 @@ export function stripCrossOriginMarkerStep(): StepDescriptor {
  * `redirectStep()` directly against the builder's lower-level API is responsible for installing the guard
  * too.
  *
- * Idempotent: calling it twice leaves one pillar step and one guard. A guard the caller had already
- * installed is relocated to the tail of `POST_AUTH` rather than duplicated -- which is where it
- * belongs anyway, since a step seated after it runs closer to `SEND` and could otherwise put the
- * marker back.
+ * A guard the caller had already installed on an unoccupied `REDIRECT` builder is relocated to the tail of
+ * `POST_AUTH` rather than duplicated -- which is where it belongs anyway, since a step seated after it
+ * runs closer to `SEND` and could otherwise put the marker back.
  *
  * @param builder - the pipeline being assembled.
  * @param overrides - redirect policy overrides; omitted yields the spec defaults.
  * @returns the same builder, for chaining.
+ * @throws PillarCollisionError when the `REDIRECT` pillar stage is already occupied (PIPE-5), leaving any
+ *   already-installed guard untouched.
  *
  * @public
  */
@@ -74,12 +75,11 @@ export function withRedirect(
   builder: PipelineBuilder,
   overrides?: Partial<RedirectSettings>,
 ): PipelineBuilder {
-  // `remove` first so a second `withRedirect()` call does not seat a second guard. `append` dedupes by
-  // `type` only for PILLAR stages (PIPE-6), and `POST_AUTH` is not one -- so without this the pillar
-  // half of this call would be idempotent while the guard half silently duplicated. `remove` is a no-op
-  // when absent, and the type symbol is this module's own, so it can only ever match this guard.
+  // Append the pillar step FIRST so a `PillarCollisionError` (or invalid `overrides`) cannot remove an
+  // already-installed guard before failing. Removing any pre-existing guard afterward relocates it to the
+  // tail of `POST_AUTH` without seating a duplicate.
   return builder
-    .remove(STRIP_MARKER_STEP_TYPE)
     .append(redirectStep(overrides))
+    .remove(STRIP_MARKER_STEP_TYPE)
     .append(stripCrossOriginMarkerStep());
 }

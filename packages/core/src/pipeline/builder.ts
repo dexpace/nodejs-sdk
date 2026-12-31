@@ -18,6 +18,19 @@ interface AnchorLocation {
   readonly index: number;
 }
 
+const VALID_STAGES: ReadonlySet<string> = new Set<string>(STAGE_ORDER);
+
+function describeType(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'Array';
+  return typeof value;
+}
+
+function describeValue(value: unknown): string {
+  if (typeof value === 'string') return `'${value}'`;
+  return describeType(value);
+}
+
 /**
  * What a pipeline carries into every call it drives, as opposed to what a single call carries
  * (`RequestOptions`) or what one step is configured with (a pillar's own settings).
@@ -77,12 +90,18 @@ export class PipelineBuilder {
    * Seats `descriptor` at the tail of its own stage bucket (PIPE-7).
    *
    * @throws ReservedStageError when the descriptor declares the terminal `SEND` stage (PIPE-8).
-   * @throws PillarCollisionError when its pillar stage already holds a step of a different type
-   *   (PIPE-5); re-seating the same `type` symbol is an idempotent no-op instead (PIPE-6).
+   * @throws PillarCollisionError when its pillar stage already holds a different step descriptor
+   *   (PIPE-5); re-seating the exact same descriptor object reference is an idempotent no-op instead
+   *   (PIPE-6).
+   * @throws an assertion failure (a caller bug, not a catchable condition) when `descriptor` is not a
+   *   valid {@link StepDescriptor} (non-null object with symbol `type`, recognized `stage`, and callable
+   *   `fn`).
    */
   append(descriptor: StepDescriptor): this {
+    this.#validateDescriptor(descriptor, 'append');
     this.#rejectReservedStage(descriptor.stage, 'append');
-    if (this.#pillarSlot(descriptor) === 'occupied-same-type') return this;
+    if (this.#pillarSlot(descriptor) === 'occupied-same-descriptor')
+      return this;
     this.#insertAt(descriptor.stage, descriptor, 'tail');
     return this;
   }
@@ -91,12 +110,17 @@ export class PipelineBuilder {
    * Seats `descriptor` at the head of its own stage bucket (PIPE-7).
    *
    * @throws ReservedStageError when the descriptor declares the terminal `SEND` stage (PIPE-8).
-   * @throws PillarCollisionError when its pillar stage already holds a step of a different type
-   *   (PIPE-5); re-seating the same `type` symbol is an idempotent no-op instead (PIPE-6).
+   * @throws PillarCollisionError when its pillar stage already holds a different step descriptor
+   *   (PIPE-5); re-seating the exact same descriptor object reference is an idempotent no-op instead
+   *   (PIPE-6).
+   * @throws an assertion failure (a caller bug, not a catchable condition) when `descriptor` is not a
+   *   valid {@link StepDescriptor}.
    */
   prepend(descriptor: StepDescriptor): this {
+    this.#validateDescriptor(descriptor, 'prepend');
     this.#rejectReservedStage(descriptor.stage, 'prepend');
-    if (this.#pillarSlot(descriptor) === 'occupied-same-type') return this;
+    if (this.#pillarSlot(descriptor) === 'occupied-same-descriptor')
+      return this;
     this.#insertAt(descriptor.stage, descriptor, 'head');
     return this;
   }
@@ -107,6 +131,8 @@ export class PipelineBuilder {
    * @throws ReservedStageError as {@link PipelineBuilder.append}, on the first offending descriptor.
    * @throws PillarCollisionError as {@link PipelineBuilder.append}. Not all-or-nothing: descriptors
    *   before the offending one are already seated — `reload` is the transactional bulk path (PIPE-23).
+   * @throws an assertion failure (a caller bug, not a catchable condition) as
+   *   {@link PipelineBuilder.append}.
    */
   appendAll(descriptors: readonly StepDescriptor[]): this {
     for (const descriptor of descriptors) this.append(descriptor);
@@ -120,6 +146,8 @@ export class PipelineBuilder {
    *
    * @throws ReservedStageError as {@link PipelineBuilder.prepend}, on the first offending descriptor.
    * @throws PillarCollisionError as {@link PipelineBuilder.prepend}. Not all-or-nothing, as above.
+   * @throws an assertion failure (a caller bug, not a catchable condition) as
+   *   {@link PipelineBuilder.prepend}.
    */
   prependAll(descriptors: readonly StepDescriptor[]): this {
     for (const descriptor of descriptors) this.prepend(descriptor);
@@ -132,13 +160,18 @@ export class PipelineBuilder {
    * @throws ReservedStageError when the descriptor declares the terminal `SEND` stage (PIPE-8).
    * @throws AnchorNotFoundError when no step of `anchorType` is present (PIPE-21).
    * @throws CrossStageEditError when the descriptor's stage differs from the anchor's (PIPE-18).
-   * @throws PillarCollisionError when the anchor's pillar stage already holds a different type (PIPE-5).
+   * @throws PillarCollisionError when the anchor's pillar stage already holds a different step
+   *   descriptor (PIPE-5).
+   * @throws an assertion failure (a caller bug, not a catchable condition) when `descriptor` is not a
+   *   valid {@link StepDescriptor}.
    */
   insertAfter(anchorType: symbol, descriptor: StepDescriptor): this {
+    this.#validateDescriptor(descriptor, 'insertAfter');
     this.#rejectReservedStage(descriptor.stage, 'insertAfter');
     const anchor = this.#requireAnchor(anchorType, 'insertAfter');
     this.#requireSameStage(anchor.stage, descriptor.stage);
-    if (this.#pillarSlot(descriptor) === 'occupied-same-type') return this;
+    if (this.#pillarSlot(descriptor) === 'occupied-same-descriptor')
+      return this;
     const bucket = this.#requireAnchorBucket(anchor);
     bucket.splice(anchor.index + 1, 0, descriptor);
     return this;
@@ -150,13 +183,18 @@ export class PipelineBuilder {
    * @throws ReservedStageError when the descriptor declares the terminal `SEND` stage (PIPE-8).
    * @throws AnchorNotFoundError when no step of `anchorType` is present (PIPE-21).
    * @throws CrossStageEditError when the descriptor's stage differs from the anchor's (PIPE-18).
-   * @throws PillarCollisionError when the anchor's pillar stage already holds a different type (PIPE-5).
+   * @throws PillarCollisionError when the anchor's pillar stage already holds a different step
+   *   descriptor (PIPE-5).
+   * @throws an assertion failure (a caller bug, not a catchable condition) when `descriptor` is not a
+   *   valid {@link StepDescriptor}.
    */
   insertBefore(anchorType: symbol, descriptor: StepDescriptor): this {
+    this.#validateDescriptor(descriptor, 'insertBefore');
     this.#rejectReservedStage(descriptor.stage, 'insertBefore');
     const anchor = this.#requireAnchor(anchorType, 'insertBefore');
     this.#requireSameStage(anchor.stage, descriptor.stage);
-    if (this.#pillarSlot(descriptor) === 'occupied-same-type') return this;
+    if (this.#pillarSlot(descriptor) === 'occupied-same-descriptor')
+      return this;
     const bucket = this.#requireAnchorBucket(anchor);
     bucket.splice(anchor.index, 0, descriptor);
     return this;
@@ -165,13 +203,17 @@ export class PipelineBuilder {
   /**
    * Swaps the first existing instance of `anchorType` for `descriptor`, in place (PIPE-19). The
    * sanctioned way past a pillar collision: PIPE-5 exempts `replace` from the pillar check, since it
-   * swaps one occupant 1:1 within its own stage and the incoming type is distinct by definition.
+   * swaps one occupant 1:1 within its own stage (including replacing a shipped pillar step with a
+   * newly configured instance sharing the same `type` symbol).
    *
    * @throws ReservedStageError when the descriptor declares the terminal `SEND` stage (PIPE-8).
    * @throws AnchorNotFoundError when no step of `anchorType` is present (PIPE-21).
    * @throws CrossStageEditError when the descriptor's stage differs from the anchor's (PIPE-19).
+   * @throws an assertion failure (a caller bug, not a catchable condition) when `descriptor` is not a
+   *   valid {@link StepDescriptor}.
    */
   replace(anchorType: symbol, descriptor: StepDescriptor): this {
+    this.#validateDescriptor(descriptor, 'replace');
     this.#rejectReservedStage(descriptor.stage, 'replace');
     const anchor = this.#requireAnchor(anchorType, 'replace');
     this.#requireSameStage(anchor.stage, descriptor.stage);
@@ -197,35 +239,39 @@ export class PipelineBuilder {
    * batch leaves the builder exactly as it was.
    *
    * @throws ReservedStageError when any descriptor declares the terminal `SEND` stage (PIPE-8).
-   * @throws PillarCollisionError when two descriptors of different types claim one pillar stage
-   *   (PIPE-5); a repeat of the same `type` on one pillar is dropped instead, so the bulk path cannot
-   *   seat two steps where `append` would seat one (PIPE-4/PIPE-6).
+   * @throws PillarCollisionError when two distinct descriptors claim one pillar stage (PIPE-5), even if
+   *   they share the same `type` symbol; a repeat of the exact same descriptor object reference on one
+   *   pillar is dropped instead, so the bulk path cannot seat two steps where `append` would seat one
+   *   (PIPE-4/PIPE-6).
+   * @throws an assertion failure (a caller bug, not a catchable condition) when any element is not a
+   *   valid {@link StepDescriptor}.
    */
   reload(descriptors: readonly StepDescriptor[]): this {
     const admitted: StepDescriptor[] = [];
-    const pillarTypes = new Map<Stage, symbol>();
+    const pillarOccupants = new Map<Stage, StepDescriptor>();
     for (const descriptor of descriptors) {
+      this.#validateDescriptor(descriptor, 'reload');
       this.#rejectReservedStage(descriptor.stage, 'reload');
       if (!PILLAR_STAGES.has(descriptor.stage)) {
         admitted.push(descriptor);
         continue;
       }
-      const seenType = pillarTypes.get(descriptor.stage);
-      // PIPE-6: a repeat of the SAME type is idempotent, not a second step.
-      if (seenType === descriptor.type) continue;
-      if (seenType !== undefined) {
+      const occupant = pillarOccupants.get(descriptor.stage);
+      // PIPE-6: re-installing the exact same descriptor object reference is idempotent, not a second step.
+      if (occupant === descriptor) continue;
+      if (occupant !== undefined) {
         throw new PillarCollisionError(
           descriptor.stage,
-          seenType,
+          occupant.type,
           descriptor.type,
         ); // PIPE-5
       }
-      pillarTypes.set(descriptor.stage, descriptor.type);
+      pillarOccupants.set(descriptor.stage, descriptor);
       admitted.push(descriptor);
     }
-    // PIPE-4: `admitted` holds at most one entry per pillar stage by construction -- a same-type repeat was
-    // skipped above rather than pushed, so a batch cannot install two steps onto one pillar the way the
-    // incremental `append` path already refuses to.
+    // PIPE-4: `admitted` holds at most one entry per pillar stage by construction -- a same-reference
+    // repeat was skipped above rather than pushed, so a batch cannot install two steps onto one pillar
+    // the way the incremental `append` path already refuses to.
     this.#buckets.clear();
     for (const descriptor of admitted) {
       const bucket = this.#buckets.get(descriptor.stage);
@@ -262,10 +308,17 @@ export class PipelineBuilder {
    * @param mode - `'flatten'` to merge its steps into this builder's stages, `'nest'` to wrap it as
    *   this builder's transport.
    * @returns a fresh builder seeded per `mode`.
-   * @throws PillarCollisionError in `'flatten'` mode when two seeded descriptors of different types
-   *   claim one pillar stage (PIPE-5) — the same rule `append` enforces.
+   * @throws PillarCollisionError in `'flatten'` mode when two distinct seeded descriptors claim one
+   *   pillar stage (PIPE-5) — the same rule `append` enforces.
+   * @throws an assertion failure (a caller bug, not a catchable condition) when `mode` is neither
+   *   `'flatten'` nor `'nest'` (PIPE-35).
    */
   static seedFrom(runtime: Runtime, mode: 'flatten' | 'nest'): PipelineBuilder {
+    const modeValue: unknown = mode;
+    invariant(
+      modeValue === 'flatten' || modeValue === 'nest',
+      `seedFrom: mode must be 'flatten' or 'nest', got ${describeValue(modeValue)}`,
+    );
     if (mode === 'flatten') {
       // Flatten produces the pipeline that REPLACES `runtime`, so it inherits `runtime`'s
       // `PipelineOptions` along with its steps: dropping them would silently un-trace a client that
@@ -293,18 +346,48 @@ export class PipelineBuilder {
     return createRuntime(flattened, this.#transport, this.#options);
   }
 
+  #validateDescriptor(descriptor: StepDescriptor, operation: string): void {
+    // Typed as `unknown` first: runtime validation exists for JS callers and casts the compiler
+    // never sees, so the checks must survive a static type that says they cannot fail.
+    const candidate: unknown = descriptor;
+    invariant(
+      typeof candidate === 'object' &&
+        candidate !== null &&
+        !Array.isArray(candidate),
+      `${operation}: expected a StepDescriptor object with {type, stage, fn}, got ${describeType(candidate)}`,
+    );
+    const {type, stage, fn} = candidate as {
+      readonly type?: unknown;
+      readonly stage?: unknown;
+      readonly fn?: unknown;
+    };
+    invariant(
+      typeof type === 'symbol',
+      `${operation}: StepDescriptor.type must be a symbol, got ${describeType(type)}`,
+    );
+    invariant(
+      typeof stage === 'string' && VALID_STAGES.has(stage),
+      `${operation}: StepDescriptor.stage must be a recognized Stage, got ${describeValue(stage)}`,
+    );
+    invariant(
+      typeof fn === 'function',
+      `${operation}: StepDescriptor.fn must be a function, got ${describeType(fn)}`,
+    );
+  }
+
   #rejectReservedStage(stage: Stage, operation: string): void {
     if (stage === 'SEND') throw new ReservedStageError(operation); // PIPE-8
   }
 
   /**
-   * PIPE-4/5/6: `'ok'` when `descriptor` may be seated, `'occupied-same-type'` when its pillar already
-   * holds that exact `type` and the edit is an idempotent no-op. A bucket emptied by `remove` counts as
-   * unoccupied.
+   * PIPE-4/5/6: `'ok'` when `descriptor` may be seated, `'occupied-same-descriptor'` when its pillar
+   * already holds that exact descriptor object reference and the edit is an idempotent no-op. A bucket
+   * emptied by `remove` counts as unoccupied.
    *
-   * @throws PillarCollisionError when the pillar holds a step of a different type (PIPE-5).
+   * @throws PillarCollisionError when the pillar holds a different descriptor object (PIPE-5), even if
+   *   both descriptors share the same `type` symbol.
    */
-  #pillarSlot(descriptor: StepDescriptor): 'ok' | 'occupied-same-type' {
+  #pillarSlot(descriptor: StepDescriptor): 'ok' | 'occupied-same-descriptor' {
     const {stage, type} = descriptor;
     if (!PILLAR_STAGES.has(stage)) return 'ok';
     const bucket = this.#buckets.get(stage);
@@ -314,7 +397,7 @@ export class PipelineBuilder {
       occupant !== undefined,
       'pillar bucket has non-zero length but its first element is undefined',
     );
-    if (occupant.type === type) return 'occupied-same-type'; // PIPE-6: idempotent re-installation.
+    if (occupant === descriptor) return 'occupied-same-descriptor'; // PIPE-6: reference identity.
     throw new PillarCollisionError(stage, occupant.type, type); // PIPE-5
   }
 
