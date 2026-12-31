@@ -79,8 +79,8 @@ function bestCandidate(
  * step turns into "leave the 401 unchanged" (AUTH-33), not an error condition.
  *
  * AUTH-25's `Authorization`-vs-`Proxy-Authorization` choice is NOT threaded through here: this
- * composer and both handlers produce the VALUE half only, and `auth-step.ts` picks the header name
- * from which challenge header the status actually carried.
+ * composer and both handlers produce the VALUE half only, and `auth-step.ts` writes it into
+ * `Authorization` for origin `401` challenges only (AUTH-25 deviation in `docs/deviations.md`).
  *
  * Handlers are stateless apart from Digest's per-nonce counter, which is safe for concurrent
  * invocation (AUTH-24).

@@ -162,9 +162,9 @@ when the deferral register was dissolved on 2026-09-04).
 `§11` rather than a stated requirement, and it is ledgered as one.
 
 **Every challenge the response offered is considered, not just the first.** A server may send
-`WWW-Authenticate` (or `Proxy-Authenticate`) once with several comma-separated challenges, or once per
-challenge — RFC 9110 §5.3 permits both, and RFC 7616 §3.3 recommends the repeated form for Digest
-algorithm discovery. Which of the two shapes reaches the step is partly the transport's accident:
+`WWW-Authenticate` once with several comma-separated challenges, or once per challenge — RFC 9110
+§5.3 permits both, and RFC 7616 §3.3 recommends the repeated form for Digest algorithm discovery.
+Which of the two shapes reaches the step is partly the transport's accident:
 `@dexpace/transport-fetch` comma-joins repeated values because WHATWG `Headers` does,
 `@dexpace/transport-undici` keeps them apart. The step reads *every* value and parses each on its own,
 so the offer is the same list either way, and `@dexpace/transport-conformance` carries a row asserting
@@ -193,6 +193,8 @@ one of them is what forwards the marker — see [`pipelines.md`](./pipelines.md)
 ## Proxy credentials are a separate axis
 
 `ProxyOptions.credentials` answers a proxy's `407`; the auth pillar answers an origin's `401`. They
-never cross: proxy credentials are never sent in answer to a `401`, and a per-request
-`Proxy-Authorization` header is dropped from the outbound pass whenever a proxy is configured. See
-`@dexpace/transport-undici`'s README — it is the only transport that can route a proxy at all.
+never cross: proxy credentials are never sent in answer to a `401`, API credentials are never sent in
+answer to a `407` (any `407` that reaches `authStep` is returned untouched and unclosed), and a
+per-request `Proxy-Authorization` header is dropped from the outbound pass whenever a proxy is
+configured. See `@dexpace/transport-undici`'s README — it is the only transport that can route a
+proxy at all.

@@ -8,10 +8,10 @@
 // hop, whatever header names the replacement carries, and additionally on an Authorization or
 // Proxy-Authorization the hook adds to an unguarded NO_AUTH hop), AUTH-29 (the cross-origin marker skips the guard and
 // stamping, is cleared from the outbound headers, and suppresses the challenge reaction too -- so the
-// credential cannot re-enter via the 401), AUTH-25 (a 407 is answered from Proxy-Authenticate into
-// Proxy-Authorization), AUTH-12/AUTH-13 (EVERY value of the matching challenge header is parsed, each
-// value on its own, so a repeated WWW-Authenticate/Proxy-Authenticate offers its later challenges too
-// and a malformed earlier value cannot swallow them), AUTH-30 (401 + WWW-Authenticate invokes the hook; a replacement re-drives
+// credential cannot re-enter via the 401), AUTH-25 deviation (an origin 407 carrying Proxy-Authenticate
+// is returned untouched rather than answered with API credentials in Proxy-Authorization), AUTH-12/AUTH-13
+// (EVERY value of WWW-Authenticate is parsed, each value on its own, so a repeated WWW-Authenticate offers
+// its later challenges too and a malformed earlier value cannot swallow them), AUTH-30 (401 + WWW-Authenticate invokes the hook; a replacement re-drives
 // exactly once through a fresh fork()), AUTH-31 (a non-replayable replacement body surfaces the
 // original challenge unchanged and unclosed), AUTH-32 (a throwing hook closes the challenge response
 // before propagating), AUTH-33 (no matching challenge header, or a hook yielding nothing -> unchanged),
@@ -482,11 +482,11 @@ describe('authStep: the cross-origin marker (AUTH-29)', () => {
 });
 
 describe('authStep: challenge detection (AUTH-25/AUTH-33)', () => {
-  test('a 407 is answered from Proxy-Authenticate into Proxy-Authorization (AUTH-25)', async () => {
+  test('a 407 with Proxy-Authenticate: Basic is returned untouched with no Proxy-Authorization sent (issue #193, AUTH-25 deviation)', async () => {
     const challenged = challengeResponse(
       407,
       'Proxy-Authenticate',
-      'Basic realm="p"',
+      'Basic realm="api"',
     );
     const success = countingResponse(200);
     const transport = new FakeTransport([
@@ -498,16 +498,13 @@ describe('authStep: challenge detection (AUTH-25/AUTH-33)', () => {
     };
     const descriptor = authStep({credentials, tiers: tiersFor('BASIC')});
 
-    await runThrough(descriptor, transport);
+    const response = await runThrough(descriptor, transport);
 
-    expect(transport.sendCount).toBe(2);
+    expect(response).toBe(challenged.response);
+    expect(transport.sendCount).toBe(1);
+    expect(challenged.cancelCount()).toBe(0);
     expect(
-      transport.calls[1]?.request.headers
-        .get('Proxy-Authorization')
-        ?.startsWith('Basic '),
-    ).toBe(true);
-    expect(
-      transport.calls[1]?.request.headers.get('Authorization'),
+      transport.calls[0]?.request.headers.get('Proxy-Authorization'),
     ).toBeUndefined();
   });
 
@@ -530,6 +527,139 @@ describe('authStep: challenge detection (AUTH-25/AUTH-33)', () => {
 
     expect(transport.sendCount).toBe(1);
     expect(response).toBe(challenged.response);
+    expect(challenged.cancelCount()).toBe(0);
+  });
+});
+
+describe('authStep: origin 407 responses are ignored across schemes (issue #193, AUTH-25 deviation)', () => {
+  test('a 407 with Proxy-Authenticate: Digest is returned untouched with no Proxy-Authorization sent', async () => {
+    const challenged = challengeResponse(
+      407,
+      'Proxy-Authenticate',
+      'Digest realm="api", nonce="n", qop="auth"',
+    );
+    const transport = new FakeTransport([
+      challenged.response,
+      countingResponse(200).response,
+    ]);
+    const credentials: AuthCredentialSet = {
+      digest: new DigestCredential('u', 'p'),
+    };
+    const descriptor = authStep({credentials, tiers: tiersFor('DIGEST')});
+
+    const response = await runThrough(descriptor, transport);
+
+    expect(response).toBe(challenged.response);
+    expect(transport.sendCount).toBe(1);
+    expect(challenged.cancelCount()).toBe(0);
+    expect(
+      transport.calls[0]?.request.headers.get('Proxy-Authorization'),
+    ).toBeUndefined();
+  });
+
+  test('a 407 with Proxy-Authenticate: Bearer triggers no bearer refresh and returns untouched', async () => {
+    let fetches = 0;
+    const challenged = challengeResponse(
+      407,
+      'Proxy-Authenticate',
+      'Bearer realm="api"',
+    );
+    const transport = new FakeTransport([
+      challenged.response,
+      countingResponse(200).response,
+    ]);
+    const descriptor = authStep({
+      credentials: {
+        bearer: {
+          provider: () => {
+            fetches += 1;
+            return Promise.resolve(
+              createBearerToken(`t${String(fetches)}`, 60_000),
+            );
+          },
+        },
+      },
+      tiers: tiersFor('OAUTH2'),
+      clock: {now: () => 0},
+    });
+    // Include a caller-set Proxy-Authorization matching the bearer token: previously, the 407
+    // branch routed into oauth2ChallengeHook, evicted the token, fetched a fresh one, and replayed
+    // it in Proxy-Authorization.
+    const request = Request.newBuilder()
+      .url('https://example.com/a')
+      .headers(
+        Headers.newBuilder().set('Proxy-Authorization', 'Bearer t1').build(),
+      )
+      .build();
+
+    const response = await runThrough(descriptor, transport, {request});
+
+    expect(response).toBe(challenged.response);
+    expect(transport.sendCount).toBe(1);
+    expect(fetches).toBe(1);
+    expect(challenged.cancelCount()).toBe(0);
+  });
+});
+
+describe('authStep: origin 407 with challengeHook or WWW-Authenticate (issue #193, AUTH-25 deviation)', () => {
+  test('a 407 does not invoke a custom challengeHook and returns untouched', async () => {
+    let hookInvoked = false;
+    const challenged = challengeResponse(
+      407,
+      'Proxy-Authenticate',
+      'Basic realm="api"',
+    );
+    const transport = new FakeTransport([
+      challenged.response,
+      countingResponse(200).response,
+    ]);
+    const descriptor = authStep({
+      credentials: {},
+      tiers: tiersFor('NO_AUTH'),
+      challengeHook: (_response, request) => {
+        hookInvoked = true;
+        return Promise.resolve(
+          request
+            .newBuilder()
+            .headers(
+              request.headers
+                .newBuilder()
+                .set('Proxy-Authorization', 'Basic aG9vaw==')
+                .build(),
+            )
+            .build(),
+        );
+      },
+    });
+
+    const response = await runThrough(descriptor, transport);
+
+    expect(response).toBe(challenged.response);
+    expect(hookInvoked).toBe(false);
+    expect(transport.sendCount).toBe(1);
+    expect(challenged.cancelCount()).toBe(0);
+  });
+
+  test('a 407 carrying WWW-Authenticate is also returned untouched', async () => {
+    const challenged = challengeResponse(
+      407,
+      'WWW-Authenticate',
+      'Basic realm="api"',
+    );
+    const transport = new FakeTransport([
+      challenged.response,
+      countingResponse(200).response,
+    ]);
+    const descriptor = authStep({
+      credentials: {basic: new BasicCredential('u', 'p')},
+      tiers: tiersFor('BASIC'),
+    });
+
+    const response = await runThrough(descriptor, transport);
+
+    expect(response).toBe(challenged.response);
+    expect(transport.sendCount).toBe(1);
+    expect(challenged.cancelCount()).toBe(0);
   });
 });
 
@@ -661,7 +791,7 @@ describe('authStep: repeated challenge headers (AUTH-12/AUTH-16/AUTH-25)', () =>
     expect(value).toContain('qop=auth');
   });
 
-  test('a repeated Proxy-Authenticate is read the same way (AUTH-25)', async () => {
+  test('a 407 with repeated Proxy-Authenticate headers is returned untouched (issue #193, AUTH-25 deviation)', async () => {
     const challenged = repeatedChallengeResponse(407, 'Proxy-Authenticate', [
       'Negotiate abc123',
       'Basic realm="p"',
@@ -675,14 +805,14 @@ describe('authStep: repeated challenge headers (AUTH-12/AUTH-16/AUTH-25)', () =>
       tiers: tiersFor('BASIC'),
     });
 
-    await runThrough(descriptor, transport);
+    const response = await runThrough(descriptor, transport);
 
-    expect(transport.sendCount).toBe(2);
+    expect(response).toBe(challenged.response);
+    expect(transport.sendCount).toBe(1);
+    expect(challenged.cancelCount()).toBe(0);
     expect(
-      transport.calls[1]?.request.headers
-        .get('Proxy-Authorization')
-        ?.startsWith('Basic '),
-    ).toBe(true);
+      transport.calls[0]?.request.headers.get('Proxy-Authorization'),
+    ).toBeUndefined();
   });
 });
 
@@ -1618,16 +1748,15 @@ describe('authStep: the bearer refresh margin, in effect (AUTH-34/AUTH-37)', () 
   });
 });
 
-describe('authStep: the replay HTTPS guard covers Proxy-Authorization too (AUTH-25/AUTH-28)', () => {
+describe('authStep: the replay HTTPS guard covers Proxy-Authorization too (AUTH-28/XCUT-16)', () => {
   test('a replacement carrying only Proxy-Authorization over plaintext is refused', async () => {
-    // AUTH-28 says ANY path where a credential will be attached, and AUTH-25 makes
-    // `Proxy-Authorization` exactly such a path for a 407. The guard's `Authorization` arm was
-    // asserted and this one was not, so dropping it left a proxy credential able to go out over
-    // plaintext with the whole suite green.
+    // AUTH-28 says ANY path where a credential will be attached, and a custom `challengeHook` on a
+    // 401 can stamp `Proxy-Authorization` onto a plaintext replay even on an unguarded `NO_AUTH`
+    // hop. Keeping this arm in `guardReplayScheme` ensures XCUT-16 is never weakened.
     const challenged = challengeResponse(
-      407,
-      'Proxy-Authenticate',
-      'Basic realm="p"',
+      401,
+      'WWW-Authenticate',
+      'Basic realm="x"',
     );
     const transport = new FakeTransport([
       challenged.response,
@@ -1658,7 +1787,7 @@ describe('authStep: the replay HTTPS guard covers Proxy-Authorization too (AUTH-
 
     expect(error).toBeInstanceOf(PlaintextCredentialError);
     expect(transport.sendCount).toBe(1); // the replacement never reached the wire
-    expect(challenged.cancelCount()).toBe(1); // and the 407 was closed before the throw
+    expect(challenged.cancelCount()).toBe(1); // and the 401 was closed before the throw
   });
 });
 

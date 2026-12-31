@@ -134,8 +134,8 @@ describe('composingHandler isolation and error propagation (AUTH-23)', () => {
 
   // There is deliberately no companion test for an `isProxy` flag. One was threaded through this
   // composer into both handlers and NEITHER read it, so the only assertion either could carry was
-  // that it changed nothing; AUTH-25's origin-vs-proxy choice lives in `auth-step.ts`'s
-  // `answerHeaderName`, which is where it is actually asserted.
+  // that it changed nothing; `auth-step.ts` answers origin `401` challenges into `Authorization`
+  // only (AUTH-25 deviation in `docs/deviations.md`) and returns `407` untouched.
   test('passes the request context through to the winning handler', async () => {
     let observedRequest: {method: string; requestTarget: string} | undefined;
     const recorder: ChallengeHandler = {

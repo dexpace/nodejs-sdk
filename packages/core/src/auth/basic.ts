@@ -28,7 +28,7 @@ function toBase64Utf8(text: string): string {
  * caller intentionally using a whitespace-only password is unusual but RFC 7617-legal, and rejecting
  * it here would be this port inventing a restriction the requirement declines to make.
  *
- * Challenge-reactive only, never preemptive: `authStep()` engages this handler on a 401/407, never on
+ * Challenge-reactive only, never preemptive: `authStep()` engages this handler on a 401, never on
  * the outbound pass. See `auth-step.ts` for that reading of AUTH-14/AUTH-23–AUTH-25.
  *
  * @param username - the user id. Must be non-empty; whitespace permitted.
