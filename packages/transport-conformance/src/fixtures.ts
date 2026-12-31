@@ -64,6 +64,12 @@ function routeBodyless(pathname: string, res: ServerResponse): boolean {
       res.writeHead(204);
       res.end();
       return true;
+    case '/early-no-content':
+      // Same early-answer shape as `/early-response`, but with a body-less 204 so transports must
+      // unwind the streaming upload producer immediately at header delivery (TRANSPORT-19).
+      res.writeHead(204, {connection: 'close'});
+      res.end();
+      return true;
     case '/not-modified':
       // Deliberately WITHOUT a `Content-Length`, though RFC 9110 15.4.5 permits a 304 to carry the
       // one a 200 would have had. undici 6.28.0 believes it: a 304 declaring 17 bytes leaves the

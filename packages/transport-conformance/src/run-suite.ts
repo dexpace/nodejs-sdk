@@ -334,6 +334,111 @@ function registerBodyRows(ctx: SuiteContext): void {
   });
 }
 
+/** Total chunks for the early-response streaming-upload fixture (~80 MiB total if never stopped). */
+const LARGE_UPLOAD_CHUNKS = 20_000;
+const LARGE_UPLOAD_CHUNK_BYTES = 4_096;
+/** Bounded wait for a transport's producer teardown after response end/close. */
+const PRODUCER_UNWIND_TIMEOUT_MS = 1_000;
+
+interface TrackedProducer {
+  readonly body: Body;
+  readonly settled: Promise<void>;
+  readonly written: () => number;
+  readonly aborted: () => boolean;
+  readonly unwound: () => boolean;
+}
+
+/**
+ * A large multi-chunk streaming body that tracks how far it wrote and whether it was aborted and
+ * unwound when the peer answered early (TRANSPORT-19).
+ */
+function trackedLargeStreamingBody(): TrackedProducer {
+  let writtenCount = 0;
+  let wasAborted = false;
+  let didUnwind = false;
+  let markSettled!: () => void;
+  const settled = new Promise<void>(resolve => {
+    markSettled = resolve;
+  });
+  const chunk = new Uint8Array(LARGE_UPLOAD_CHUNK_BYTES);
+  const body: Body = {
+    kind: 'stream',
+    mediaType: 'application/octet-stream',
+    contentLength: -1,
+    replayable: false,
+    async writeTo(sink) {
+      const writer = sink.getWriter();
+      try {
+        for (let index = 0; index < LARGE_UPLOAD_CHUNKS; index += 1) {
+          await writer.write(chunk);
+          writtenCount += 1;
+        }
+        await writer.close();
+      } catch {
+        wasAborted = true;
+      } finally {
+        didUnwind = true;
+        markSettled();
+      }
+    },
+  };
+  return {
+    body,
+    settled,
+    written: () => writtenCount,
+    aborted: () => wasAborted,
+    unwound: () => didUnwind,
+  };
+}
+
+/** Runs `body` against its own fresh fixture server so early-response sockets never poison another row. */
+async function withFreshServer<T>(
+  body: (origin: string) => Promise<T>,
+): Promise<T> {
+  const dedicated = await startFixtureServer();
+  try {
+    return await body(dedicated.url);
+  } finally {
+    await dedicated.close();
+  }
+}
+
+async function waitForUnwind(settled: Promise<void>): Promise<void> {
+  await Promise.race([
+    settled,
+    new Promise<void>(resolve => {
+      setTimeout(resolve, PRODUCER_UNWIND_TIMEOUT_MS);
+    }),
+  ]);
+}
+
+async function assertEarlyResponseUnwinds(
+  ctx: SuiteContext,
+  path: string,
+  finish: (response: Awaited<ReturnType<Transport['send']>>) => Promise<void>,
+): Promise<void> {
+  await withFreshServer(async origin => {
+    await withTransport(ctx.makeTransport, async transport => {
+      const producer = trackedLargeStreamingBody();
+      const request = Request.newBuilder()
+        .method('POST')
+        .url(`${origin}${path}`)
+        .body(producer.body)
+        .build();
+      const response = await transport.send(request);
+      try {
+        await finish(response);
+        await waitForUnwind(producer.settled);
+        expect(producer.unwound()).toBe(true);
+        expect(producer.aborted()).toBe(true);
+        expect(producer.written()).toBeLessThan(LARGE_UPLOAD_CHUNKS);
+      } finally {
+        await response.close();
+      }
+    });
+  });
+}
+
 function registerProducerRows(ctx: SuiteContext): void {
   describe('TRANSPORT-19: an abandoned or failed request-body producer', () => {
     test('a producer that fails after delivery does not escape as an unhandled rejection', async () => {
@@ -367,6 +472,28 @@ function registerProducerRows(ctx: SuiteContext): void {
         await response.close();
         // Outlives the producer, so the rejection has actually happened by the time the row ends.
         await new Promise(resolve => setTimeout(resolve, POST_DELIVERY_MS * 3));
+      });
+    });
+
+    test('an early 413 response unwinds a large streaming producer when the response is read', async () => {
+      await assertEarlyResponseUnwinds(ctx, '/early-response', async res => {
+        expect(res.status.code).toBe(413);
+        expect(await res.text()).toBe('too large');
+      });
+    });
+
+    test('an early 413 response unwinds a large streaming producer when closed unread', async () => {
+      await assertEarlyResponseUnwinds(ctx, '/early-response', async res => {
+        expect(res.status.code).toBe(413);
+        await res.close();
+      });
+    });
+
+    test('an early 204 no-body response unwinds a large streaming producer immediately', async () => {
+      await assertEarlyResponseUnwinds(ctx, '/early-no-content', res => {
+        expect(res.status.code).toBe(204);
+        expect(res.body).toBeNull();
+        return Promise.resolve();
       });
     });
   });

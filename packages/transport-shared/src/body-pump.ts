@@ -17,6 +17,11 @@ export interface BodyPump {
   abandon(cause: unknown): Promise<void>;
 }
 
+interface ControlledSink {
+  readonly sink: WritableStream<Uint8Array>;
+  error(cause: unknown): void;
+}
+
 /**
  * The sink handed to `writeTo`, interposed rather than passing the `TransformStream`'s own writable
  * straight through. Closing belongs to whoever created the stream (BODY-8), and the two conventions
@@ -25,15 +30,33 @@ export interface BodyPump {
  * exactly once for both shapes — handing over the raw writable would either double-close (a
  * `TypeError` that surfaces as a failed send) or never close at all (the native client waiting
  * forever on a stream that never ends).
+ *
+ * Exposes `error(cause)` so teardown can error the interposed sink directly: a producer using
+ * `readable.pipeTo(sink)` against an idle source that has not yet yielded a chunk only observes
+ * errors on `sink` itself, not on the downstream `TransformStream` writable.
  */
 function interposedSink(
   writer: WritableStreamDefaultWriter<Uint8Array>,
-): WritableStream<Uint8Array> {
-  return new WritableStream<Uint8Array>({
+): ControlledSink {
+  let sinkController: WritableStreamDefaultController | undefined;
+  const sink = new WritableStream<Uint8Array>({
+    start(controller) {
+      sinkController = controller;
+    },
     write: chunk => writer.write(chunk),
     close: () => undefined,
     abort: () => undefined,
   });
+  return {
+    sink,
+    error(cause: unknown) {
+      try {
+        sinkController?.error(cause);
+      } catch {
+        // Already closed or errored; idempotent.
+      }
+    },
+  };
 }
 
 /**
@@ -48,11 +71,20 @@ function interposedSink(
  * @internal
  */
 export function pumpBody(body: Body): BodyPump {
-  const {readable, writable} = new TransformStream<Uint8Array, Uint8Array>();
+  let controller: TransformStreamDefaultController<Uint8Array> | undefined;
+  const {readable, writable} = new TransformStream<Uint8Array, Uint8Array>({
+    start(ctrl) {
+      controller = ctrl;
+    },
+  });
   const writer = writable.getWriter();
+  const interposed = interposedSink(writer);
+  void writer.closed.catch((error: unknown) => {
+    interposed.error(error);
+  });
   const done = (async () => {
     try {
-      await body.writeTo(interposedSink(writer));
+      await body.writeTo(interposed.sink);
     } catch (error) {
       await writer.abort(error).catch(() => undefined);
       throw error;
@@ -63,6 +95,18 @@ export function pumpBody(body: Body): BodyPump {
     readable,
     done,
     abandon: async (cause: unknown) => {
+      // Error both the interposed sink and the transform controller before aborting the writer:
+      // - `interposed.error(cause)` wakes a `pipeTo` producer parked on an idle source that has
+      //   not called `write()` yet (otherwise `done` would never settle).
+      // - `controller.error(cause)` unblocks a producer parked on TransformStream backpressure on
+      //   Bun 1.3.14 (JavaScriptCore Web Streams) even when `readable` is locked; Bun throws a
+      //   `TypeError` if the stream has already closed, so ignore a settled-controller throw.
+      interposed.error(cause);
+      try {
+        controller?.error(cause);
+      } catch {
+        // Already closed or errored; teardown below is idempotent.
+      }
       // `abort` is idempotent, satisfying TRANSPORT-19's idempotent-teardown clause; awaiting the
       // producer with its rejection swallowed guarantees it has unwound before `send()` returns.
       await writer.abort(cause).catch(() => undefined);
