@@ -298,9 +298,24 @@ describe('redirect response lifecycle over real Node Web Streams', () => {
     // The other half of the mapper: a cancellation must stay distinguishable from a timeout, and
     // `AbortSignal.timeout()`'s reason (`TimeoutError`) is runtime-provided.
     const signal = AbortSignal.timeout(1);
-    await new Promise(resolve => {
-      signal.addEventListener('abort', resolve, {once: true});
-    });
+    // A ref'd deadline holds the loop open while waiting for `AbortSignal.timeout()`'s unref'd
+    // timer and fails loudly if the abort never arrives (see tests/node-conformance/README.md).
+    if (!signal.aborted) {
+      let deadline;
+      try {
+        await new Promise((resolve, reject) => {
+          deadline = setTimeout(() => {
+            reject(new Error('AbortSignal.timeout(1) did not fire within 5s'));
+          }, 5_000);
+          signal.addEventListener('abort', () => resolve(undefined), {
+            once: true,
+          });
+        });
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
+    assert.equal(signal.aborted, true);
     const never = countingResponse(200);
     const transport = new FakeTransport([never.response]);
     const seed = aRequest();
