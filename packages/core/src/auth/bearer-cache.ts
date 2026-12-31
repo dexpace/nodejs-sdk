@@ -6,6 +6,7 @@ import {
   type TokenProvider,
 } from './credential.js';
 import {AuthResolutionError} from './errors.js';
+import {markTokenProviderFailure} from './token-provider-error.js';
 import {abortToSdkError} from '../cancellation.js';
 import {getGlobalLogger} from '../observability/logger.js';
 
@@ -70,8 +71,8 @@ export interface BearerFetch {
 }
 
 /**
- * Calls `provider` so that a SYNCHRONOUS failure reaches the async channel like every other provider
- * failure (AUTH-37, AUTH-38).
+ * Calls `provider` so that BOTH a synchronous throw and an asynchronous rejection reach the async
+ * channel marked as a token-provider failure (AUTH-11, AUTH-37, AUTH-38, issue #184).
  *
  * A `TokenProvider` is caller-supplied code. Its declared return type is `Promise<BearerToken>`, but
  * a plain-JS provider can throw before returning, or return something that is not a promise at all --
@@ -82,12 +83,12 @@ export interface BearerFetch {
  * cached token to stamp.
  *
  * An `async` wrapper, NOT `Promise.resolve().then(provider)`: an async function body runs
- * synchronously up to its first `await`, so the provider is still invoked in the same tick as the
+ * synchronously up to its first `await`, so `provider()` is still invoked in the same tick as the
  * `inFlight` assignment. Deferring it by a microtask would put an await between the single-flight
- * check and the assignment -- the one thing the guard's lock-free correctness rests on. Returning
- * `provider()` unawaited is likewise deliberate: `await`ing it here would trip `return-await` outside
- * a try, and buys nothing, because the `async` keyword already converts a synchronous throw into a
- * rejection.
+ * check and the assignment -- the one thing the guard's lock-free correctness rests on. Awaiting
+ * `provider()` inside `try / catch` marks both synchronous throws and async rejections in the
+ * `WeakSet` side table before rethrowing the exact original throwable unwrapped (AUTH-11), so an
+ * enclosing `retryStep` does not re-run a failing token client a second time.
  *
  * No `signal` is passed because {@link TokenProvider} takes no parameters at all: a coalesced fetch
  * is owned by no single call, so there is nothing a caller signal could correctly mean here. See
@@ -97,7 +98,12 @@ export interface BearerFetch {
  * caller-supplied code.
  */
 async function invokeProvider(provider: TokenProvider): Promise<BearerToken> {
-  return provider();
+  try {
+    return await provider();
+  } catch (error) {
+    markTokenProviderFailure(error);
+    throw error;
+  }
 }
 
 /**
