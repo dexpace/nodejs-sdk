@@ -177,10 +177,10 @@ the range can be wrong are rejected there: the path must exist and be a regular 
 independently — `count` defaults to `size - start`, which goes negative past end-of-file and then
 *satisfies* the sum check, silently producing a zero-byte upload.
 
-`writeTo()` opens a **fresh** handle per call, so a retry re-sends the same bytes. It does not close
-the sink it was handed (`BODY-8` — closing belongs to whoever created it) but aborts it on failure,
-so a consumer sees the error rather than a silently truncated stream. A short read raises rather than
-reporting success (`BODY-13`).
+`writeTo()` opens a **fresh** handle per call, so a retry re-sends the same bytes. It closes the
+sink it was handed on success and aborts it on failure — matching the `Body.writeTo` contract — so
+a consumer sees either a clean completion or an error rather than a silently truncated stream. A
+short read raises rather than reporting success (`BODY-13`).
 
 **Transports recognize a file body structurally, on `body.kind === 'file'`, never by `instanceof`.**
 That is what lets `@dexpace/transport-undici` dispatch straight off the file — honoring `start`/`count`,
