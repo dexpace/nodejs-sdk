@@ -11,7 +11,12 @@
 // allow-list, default-deny).
 import {describe, expect, test} from 'bun:test';
 import fc from 'fast-check';
-import {redactHeaderValue, redactUrl} from './redaction.js';
+import {
+  redactHeaderValue,
+  redactUrl,
+  redactUrlsInText,
+  redactUrlValue,
+} from './redaction.js';
 
 describe('redactUrl: components and allow-lists (OBS-11..14)', () => {
   test('userinfo is always redacted', () => {
@@ -56,8 +61,17 @@ describe('redactUrl: components and allow-lists (OBS-11..14)', () => {
     );
   });
 
-  test('opaque URLs like mailto are not altered to contain double slashes', () => {
-    expect(redactUrl('mailto:a@b.com')).toBe('mailto:a@b.com');
+  test('non-http(s) schemes log only the scheme, never leaking opaque bodies or queries (#191)', () => {
+    expect(redactUrl('mailto:a@b.com')).toBe('mailto:');
+    expect(redactUrl('mailto:a@b.com?subject=SECRET')).toBe('mailto:');
+    expect(redactUrl('myapp://callback?code=SECRET')).toBe('myapp:');
+    expect(
+      redactUrl('myapp://user:PASSWORD@callback/p?code=SECRET#tok=S2'),
+    ).toBe('myapp:');
+    expect(redactUrl('data:text/plain;base64,U0VDUkVU')).toBe('data:');
+    expect(redactUrl('javascript:alert("SECRET")')).toBe('javascript:');
+    expect(redactUrl('file:///home/user/.ssh/id_rsa')).toBe('file:');
+    expect(redactUrl('ftp://user:PASSWORD@example.com/file')).toBe('ftp:');
   });
 });
 
@@ -172,5 +186,109 @@ describe('redactHeaderValue (OBS-16, OBS-17, OBS-18)', () => {
     expect(() =>
       redactHeaderValue('Location', null as unknown as string),
     ).toThrow();
+  });
+});
+
+describe('redactHeaderValue: malformed and non-http(s) URLs (#191)', () => {
+  test('masks userinfo and drops query/fragment on unparseable Location headers (#191)', () => {
+    const noQuery = redactHeaderValue(
+      'Location',
+      'https://user:PASSWORD@bad host/x',
+    );
+    expect(noQuery).toBe('https://***@bad host/x');
+    expect(noQuery).not.toContain('user');
+    expect(noQuery).not.toContain('PASSWORD');
+
+    const withQueryAndFrag = redactHeaderValue(
+      'Location',
+      'https://user:PASSWORD@bad host/x?token=SECRET#frag=S2',
+    );
+    expect(withQueryAndFrag).toBe('https://***@bad host/x?***');
+    expect(withQueryAndFrag).not.toContain('user');
+    expect(withQueryAndFrag).not.toContain('PASSWORD');
+    expect(withQueryAndFrag).not.toContain('SECRET');
+    expect(withQueryAndFrag).not.toContain('S2');
+
+    const atInPassword = redactHeaderValue(
+      'Location',
+      'https://user:p@ssword@bad host/x',
+    );
+    expect(atInPassword).toBe('https://***@bad host/x');
+    expect(atInPassword).not.toContain('p@ssword');
+    expect(atInPassword).not.toContain('ssword');
+
+    const protoRel = redactHeaderValue(
+      'Content-Location',
+      '//user:PASSWORD@example.com/path?token=SECRET',
+    );
+    expect(protoRel).toBe('//***@example.com/path?***');
+    expect(protoRel).not.toContain('user');
+    expect(protoRel).not.toContain('PASSWORD');
+    expect(protoRel).not.toContain('SECRET');
+  });
+
+  test('reduces non-http(s) Location headers to scheme-only, even when unparseable (#191)', () => {
+    expect(redactHeaderValue('Location', 'myapp://callback?code=SECRET')).toBe(
+      'myapp:',
+    );
+    expect(
+      redactHeaderValue(
+        'Location',
+        'myapp://user:PASSWORD@bad host/x?code=SECRET',
+      ),
+    ).toBe('myapp:');
+    expect(
+      redactHeaderValue('Location', 'data:text/plain;base64,U0VDUkVU'),
+    ).toBe('data:');
+    expect(redactHeaderValue('Location', 'javascript:alert(1)')).toBe(
+      'javascript:',
+    );
+  });
+});
+
+describe('redactUrlValue and redactUrlsInText edge cases (#191)', () => {
+  test('masks userinfo on unparseable single-slash, schemeless, and tab-obfuscated inputs', () => {
+    expect(redactUrlValue('https:/alice:PASSWORD@bad host/x')).toBe(
+      'https:***@bad host/x',
+    );
+    expect(redactUrlValue('123alice:PASSWORD@bad host/x#frag=SECRET')).toBe(
+      '***@bad host/x?***',
+    );
+    expect(redactUrlValue('my\tapp://alice:PASSWORD@bad host/x?code=S')).toBe(
+      'myapp:',
+    );
+    expect(redactUrlValue('::bad')).toBe('::bad');
+  });
+
+  test('redactUrlsInText redacts embedded URLs while leaving unrelated text intact', () => {
+    expect(redactUrlsInText('plain network failure')).toBe(
+      'plain network failure',
+    );
+    expect(
+      redactUrlsInText(
+        'Request cannot be constructed from a URL that includes credentials: https://alice:PASSWORD@example.com/path',
+      ),
+    ).toBe(
+      'Request cannot be constructed from a URL that includes credentials: https://***:***@example.com/path',
+    );
+    expect(
+      redactUrlsInText(
+        'failed on "myapp://callback?code=SECRET" and https://example.com/p?api-version=2&token=SECRET',
+      ),
+    ).toBe(
+      'failed on "myapp:" and https://example.com/p?api-version=2&token=***',
+    );
+    expect(redactUrlsInText('not a scheme 123://keep and :://keep')).toBe(
+      'not a scheme 123://keep and :://keep',
+    );
+  });
+
+  test('property: redactUrlValue and redactUrlsInText never throw for any string', () => {
+    fc.assert(
+      fc.property(fc.string(), value => {
+        expect(() => redactUrlValue(value)).not.toThrow();
+        expect(() => redactUrlsInText(value)).not.toThrow();
+      }),
+    );
   });
 });

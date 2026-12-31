@@ -5,16 +5,31 @@ import type {Builder} from './builder.js';
 import {requireField} from './builder.js';
 import {UrlConstructionError, RequestBodyNotAllowedError} from './errors.js';
 import {type Method, isBodyForbidden} from './method.js';
+import {redactUrl, redactUrlValue} from '../observability/redaction.js';
 import {Headers} from './headers.js';
 
-function parseUrl(raw: string): URL {
-  try {
-    return new URL(raw);
-  } catch (e: unknown) {
-    throw new UrlConstructionError(`malformed or non-absolute URL: ${raw}`, {
-      cause: e,
-    });
+function parseRequestUrl(input: string | URL): URL {
+  let parsed: URL;
+  if (input instanceof URL) {
+    parsed = new URL(input.href);
+  } else {
+    try {
+      parsed = new URL(input);
+    } catch {
+      // Omit the native TypeError as `cause`: Node attaches the raw string on `cause.input` and
+      // Bun repeats it in `cause.message`, either of which leaks URL secrets through error logs
+      // (#191).
+      throw new UrlConstructionError(
+        `malformed or non-absolute URL: ${redactUrlValue(input)}`,
+      );
+    }
   }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new UrlConstructionError(
+      `request URL must not include userinfo: ${redactUrl(parsed)}`,
+    );
+  }
+  return parsed;
 }
 
 // eslint-disable-next-line max-params -- private, builder-internal plumbing; field count fixed by HTTP-6
@@ -165,13 +180,14 @@ export class RequestBuilder implements Builder<Request> {
    * Sets the target URL, parsing and copying it immediately so later mutation of a caller's `URL`
    * cannot reach the built request.
    *
-   * @param url - an absolute URL, as a string or a `URL`.
+   * @param url - an absolute URL without embedded userinfo, as a string or a `URL`.
    * @returns this builder, for chaining.
-   * @throws {@link UrlConstructionError} when a string input is malformed or not absolute; the
-   * message carries the offending input and chains the underlying failure as `cause` (HTTP-47).
+   * @throws {@link UrlConstructionError} when the input is malformed, not absolute, or carries
+   * embedded userinfo (`user:pass@`); the message carries the offending input in redacted form
+   * (HTTP-47, #191).
    */
   url(url: string | URL): this {
-    this.#url = url instanceof URL ? new URL(url.href) : parseUrl(url);
+    this.#url = parseRequestUrl(url);
     return this;
   }
 

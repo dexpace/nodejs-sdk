@@ -229,7 +229,7 @@ describe('structured events: request and response (OBS-39)', () => {
     const {logger, events} = spyLogger();
     const transport = new FakeTransport([countingResponse(200).response]);
     const req = Request.newBuilder()
-      .url('https://user:secret@example.com/api?token=secret#token=hash')
+      .url('https://example.com/api?token=secret#token=hash')
       .method('GET')
       .build();
 
@@ -265,6 +265,33 @@ describe('structured events: request and response (OBS-39)', () => {
     expect(failureEvent?.event).toBe('http.response');
     expect(failureEvent?.['error.type']).toBe('Error');
     expect(failureEvent?.cause).toBeDefined();
+  });
+
+  test('redacts URLs carrying credentials or query secrets from logged failure causes (#191)', async () => {
+    const {logger, events} = spyLogger();
+    const leaked = new TypeError(
+      'Request cannot be constructed from a URL that includes credentials: https://user:PASSWORD@example.com/path?api_key=SECRET&api-version=2',
+    );
+    const transport = new FakeTransport([leaked]);
+
+    let caught: unknown;
+    try {
+      await send(loggingStep({logger, granularity: 'headers'}), transport);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBe(leaked);
+
+    const failureEvent = events.find(e => e.event === 'http.response');
+    const cause = failureEvent?.cause as Error;
+    expect(cause).toBeInstanceOf(Error);
+    expect(cause.name).toBe('TypeError');
+    expect(cause.message).toContain('https://***:***@example.com/path');
+    expect(cause.message).toContain('api-version=2');
+    expect(cause.message).toContain('api_key=***');
+    expect(cause.message).not.toContain('user');
+    expect(cause.message).not.toContain('PASSWORD');
+    expect(cause.message).not.toContain('SECRET');
   });
 });
 
@@ -343,6 +370,40 @@ describe('location header redaction (OBS-17)', () => {
     expect(
       String(responseEvent?.['http.response.header.location']),
     ).not.toContain('SECRET');
+  });
+
+  test('a malformed or non-http(s) Location header never leaks secrets (#191)', async () => {
+    for (const [location, expected, secrets] of [
+      [
+        'https://user:PASSWORD@bad host/x',
+        'https://***@bad host/x',
+        ['user', 'PASSWORD'],
+      ],
+      [
+        'https://user:PASSWORD@bad host/x?token=SECRET',
+        'https://***@bad host/x?***',
+        ['user', 'PASSWORD', 'SECRET'],
+      ],
+      [
+        'myapp://callback?code=SECRET',
+        'myapp:',
+        ['callback', 'code', 'SECRET'],
+      ],
+    ] as const) {
+      const {logger, events} = spyLogger();
+      const transport = new FakeTransport([
+        countingResponse({status: 302, headers: {location}}),
+      ]);
+
+      await send(loggingStep({logger, granularity: 'headers'}), transport);
+
+      const responseEvent = events.find(e => e.event === 'http.response');
+      const logged = String(responseEvent?.['http.response.header.location']);
+      expect(logged).toBe(expected);
+      for (const secret of secrets) {
+        expect(logged).not.toContain(secret);
+      }
+    }
   });
 });
 

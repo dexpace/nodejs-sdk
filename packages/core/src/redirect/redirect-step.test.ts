@@ -501,33 +501,63 @@ describe('REDIR-28: the loop-detected and malformed-Location events (G3)', () =>
       setGlobalLogger(NOOP_LOGGER);
     }
   });
+});
 
-  test('emits http.redirect.malformedLocation with the RAW header', async () => {
+describe('REDIR-28 (#191): malformed-Location redaction', () => {
+  test('emits http.redirect.malformedLocation with a redacted location, never leaking secrets (#191)', async () => {
+    // Deviation from REDIR-28's raw-Location carve-out (recorded in docs/deviations.md):
+    // unfollowed Location headers include valid non-http(s) URIs such as OAuth app callbacks
+    // (`myapp://callback?code=...`) and malformed absolute URLs with embedded credentials, so the
+    // event logs `location` through the shared URL redactor rather than `location.raw` verbatim.
     const {createLogger, setGlobalLogger, NOOP_LOGGER} =
       await import('../observability/logger.js');
-    const events: Map<string, unknown>[] = [];
-    setGlobalLogger(
-      createLogger((_level, fields) => {
-        events.push(new Map(fields));
-      }),
-    );
+    const cases: readonly (readonly [string, string, readonly string[]])[] = [
+      ['javascript:alert(1)', 'javascript:', ['alert']],
+      [
+        'myapp://callback?code=SECRET',
+        'myapp:',
+        ['callback', 'code', 'SECRET'],
+      ],
+      ['data:text/plain;base64,U0VDUkVU', 'data:', ['U0VDUkVU']],
+      [
+        'https://user:PASSWORD@bad host/x?token=SECRET',
+        'https://***@bad host/x?***',
+        ['user', 'PASSWORD', 'token', 'SECRET'],
+      ],
+      [
+        'https://user:PASSWORD@bad host/x',
+        'https://***@bad host/x',
+        ['user', 'PASSWORD'],
+      ],
+    ];
 
-    try {
-      const bad = countingResponse(302);
-      const transport = new FakeTransport([
-        withLocation(bad.response, 'javascript:alert(1)'),
-      ]);
-
-      await runThrough(redirectStep(), transport);
-
-      const malformed = events.filter(
-        e => e.get('event') === 'http.redirect.malformedLocation',
+    for (const [headerValue, expectedLocation, forbidden] of cases) {
+      const events: Map<string, unknown>[] = [];
+      setGlobalLogger(
+        createLogger((_level, fields) => {
+          events.push(new Map(fields));
+        }),
       );
-      expect(malformed).toHaveLength(1);
-      // REDIR-28's carve-out: unredacted, because it never parsed into a URL.
-      expect(malformed[0]?.get('location.raw')).toBe('javascript:alert(1)');
-    } finally {
-      setGlobalLogger(NOOP_LOGGER);
+      try {
+        const bad = countingResponse(302);
+        const transport = new FakeTransport([
+          withLocation(bad.response, headerValue),
+        ]);
+
+        await runThrough(redirectStep(), transport);
+
+        const malformed = events.filter(
+          e => e.get('event') === 'http.redirect.malformedLocation',
+        );
+        expect(malformed).toHaveLength(1);
+        expect(malformed[0]?.has('location.raw')).toBe(false);
+        expect(malformed[0]?.get('location')).toBe(expectedLocation);
+        for (const secret of forbidden) {
+          expect(String(malformed[0]?.get('location'))).not.toContain(secret);
+        }
+      } finally {
+        setGlobalLogger(NOOP_LOGGER);
+      }
     }
   });
 });
@@ -596,11 +626,14 @@ describe('Phase 7b retrofit: redirect rejection logging', () => {
 
 // --- REDIR-28 / XCUT-19: the rejection record ---------------------------------------------------
 
-/** A seed carrying both things OBS-11 and OBS-12 name: userinfo, and a non-allow-listed query value. */
-const SECRET_SEED =
-  'https://alice:hunter2@example.com/start?access_token=SUPERSECRET';
+/**
+ * A seed carrying a non-allow-listed query secret (OBS-12). Userinfo is now rejected at
+ * `RequestBuilder.url()` (#191) so no `Request` can carry it; OBS-11 userinfo redaction in
+ * `SchemeDowngradeError`/`NonReplayableBodyError` messages stays pinned directly in `errors.test.ts`.
+ */
+const SECRET_SEED = 'https://example.com/start?access_token=SUPERSECRET';
 /** What `redactUrl()` makes of {@link SECRET_SEED}; the shape every URL field on this path must have. */
-const REDACTED_SEED = 'https://***:***@example.com/start?access_token=***';
+const REDACTED_SEED = 'https://example.com/start?access_token=***';
 
 /**
  * Drives one redirect step to settlement over `transport`, capturing every record it emits, and
@@ -658,7 +691,7 @@ function expectNoSecret(
   }
 }
 
-const SECRETS = ['alice', 'hunter2', 'SUPERSECRET', 'ALSOSECRET'] as const;
+const SECRETS = ['SUPERSECRET', 'ALSOSECRET'] as const;
 
 describe('REDIR-28/XCUT-19: the rejection record never carries a raw URL', () => {
   test('redacts the downgrade rejection cause and its url.full field', async () => {
@@ -674,7 +707,6 @@ describe('REDIR-28/XCUT-19: the rejection record never carries a raw URL', () =>
     // The logger renders a cause as `name: message` (observability/logger.ts), so the MESSAGE is the
     // log field. The 8192-byte field cap truncates nothing here, and would not have helped if it did.
     expect(String(record?.get('cause'))).toStartWith('SchemeDowngradeError: ');
-    expect(String(record?.get('cause'))).toContain('***:***@');
     expect(String(record?.get('cause'))).toContain('access_token=***');
     expect(String(record?.get('cause'))).toContain('code=***');
     expect(record?.get('url.full')).toBe(REDACTED_SEED);
@@ -715,9 +747,8 @@ describe('REDIR-28/XCUT-19: the rejection record never carries a raw URL', () =>
 
   test('carries url.full on a rejection with no error, matching the other events', async () => {
     // The `return-current` rejections -- loop detected, hop cap, malformed Location -- emit the same
-    // event with no cause. They still name the hop, and it is still redacted. The malformed-Location
-    // one is the sharpest case: REDIR-28 lets the sibling `malformedLocation` event log the header
-    // RAW, so this record is the only redacted URL anywhere on that path.
+    // event with no cause. They still name the hop, and it is still redacted; the sibling
+    // `malformedLocation` event redacts its `location` field too (#191).
     const hop = countingResponse(302);
     const records = await recordsFromRun(
       Request.newBuilder().url(SECRET_SEED).build(),

@@ -129,12 +129,14 @@ export class ProtocolParseError extends DexpaceError {}
 /**
  * Thrown when a URL cannot be constructed from what a caller supplied.
  *
- * Three cases, all of them "this input has no URL form":
+ * Three cases, all of them "this input has no valid URL form":
  *
- * - A request URL that is malformed or not absolute (HTTP-47). The message carries the offending
- *   input and the underlying parse failure is chained as `cause`.
- * - A base URL handed to `buildRequest()` that is malformed, not absolute, or carries a fragment
- *   (SEAM-27).
+ * - A request URL that is malformed, not absolute, or carries embedded userinfo (`user:pass@`)
+ *   (HTTP-47, #191). The message carries the input in redacted form (userinfo masked, query and
+ *   fragment scrubbed, non-`http:`/`https:` schemes reduced to scheme-only) and omits the native
+ *   parse error as `cause` so raw secrets never leak through logs or `util.inspect`.
+ * - A base URL handed to `buildRequest()` that is malformed, not absolute, carries userinfo, or
+ *   carries a fragment (SEAM-27, #191).
  * - A query-parameter name or value carrying an unpaired surrogate. Such a string has no UTF-8
  *   form, so RFC 3986 percent-encoding is undefined for it and `QueryParams.encode()` could only
  *   fail; `QueryParamsBuilder.add` rejects it at the call that supplied it instead. `cause` is not

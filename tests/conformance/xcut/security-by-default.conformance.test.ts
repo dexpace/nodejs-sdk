@@ -177,6 +177,65 @@ describe('XCUT-19: a rejected redirect logs no raw URL (OBS-11, OBS-12, REDIR-28
   });
 });
 
+function assertRecordsContainNoSecret(
+  records: readonly Map<string, unknown>[],
+  forbidden: readonly string[],
+): void {
+  for (const record of records) {
+    for (const field of record.values()) {
+      const rendered = String(field);
+      for (const secret of forbidden) {
+        expect(rendered).not.toContain(secret);
+      }
+    }
+  }
+}
+
+describe('XCUT-19 (#191): unfollowed Location headers never leak secrets', () => {
+  const SECRET = 'SUPERSECRETTOKEN';
+
+  test('redacts unfollowed custom-scheme and malformed Location headers across redirect and logging events', async () => {
+    const cases: readonly (readonly [string, readonly string[]])[] = [
+      [`myapp://callback?code=${SECRET}`, ['callback', 'code', SECRET]],
+      [
+        `https://alice:${SECRET}@bad host/x?token=TOK_${SECRET}`,
+        ['alice', SECRET, `TOK_${SECRET}`],
+      ],
+    ];
+
+    for (const [locationTarget, forbidden] of cases) {
+      const pipeline = buildComposedPipeline();
+      const records: Map<string, unknown>[] = [];
+      setGlobalLogger(
+        createLogger((_level, fields) => {
+          records.push(new Map(fields));
+        }),
+      );
+      try {
+        const response = await pipeline.runtime.send(
+          Request.newBuilder()
+            .url(
+              `${server.url}/redirect-unfollowed-location?target=${encodeURIComponent(locationTarget)}`,
+            )
+            .build(),
+        );
+        expect(response.status.code).toBe(302);
+        await response.close();
+
+        const malformed = records.filter(
+          r => r.get('event') === 'http.redirect.malformedLocation',
+        );
+        expect(malformed).toHaveLength(1);
+        expect(malformed[0]?.has('location.raw')).toBe(false);
+        assertRecordsContainNoSecret(records, forbidden);
+      } finally {
+        setGlobalLogger(NOOP_LOGGER);
+        await pipeline.close();
+      }
+    }
+  });
+});
+
 describe('XCUT-16: a credential is never stamped over a non-HTTPS transport', () => {
   test('refuses a bearer credential over http:// before fetching the token', async () => {
     let providerInvocations = 0;

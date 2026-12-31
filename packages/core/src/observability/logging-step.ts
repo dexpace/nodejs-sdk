@@ -25,6 +25,7 @@ import {
 import {
   redactHeaderValue,
   redactUrl,
+  redactUrlsInText,
   type DroppedHeaderPolicy,
 } from './redaction.js';
 import {
@@ -280,6 +281,14 @@ function emitResponseEvent(
   });
 }
 
+function sanitizeErrorForLog(error: Error): Error {
+  const redactedMessage = redactUrlsInText(error.message);
+  if (redactedMessage === error.message) return error;
+  const sanitized = new Error(redactedMessage);
+  sanitized.name = error.name;
+  return sanitized;
+}
+
 function emitFailureEvent(
   context: EmitContext,
   outcome: {error: Error; elapsedMs: number},
@@ -442,6 +451,7 @@ async function executePipeline(args: PipelineExecutionArgs): Promise<Response> {
     return captured;
   } catch (caught) {
     const error = toError(caught);
+    const loggedError = sanitizeErrorForLog(error);
     const elapsedMs = instruments.clock.monotonic() - startedAt;
 
     instruments.requestCounter.add(1, {
@@ -452,9 +462,9 @@ async function executePipeline(args: PipelineExecutionArgs): Promise<Response> {
       method: outbound.method,
       errorType: error.name,
     });
-    emitFailureEvent(emitContext, {error, elapsedMs});
+    emitFailureEvent(emitContext, {error: loggedError, elapsedMs});
 
-    span.recordException(error);
+    span.recordException(loggedError);
     throw caught;
   }
 }
