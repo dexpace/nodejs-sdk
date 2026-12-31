@@ -8,6 +8,8 @@
 import {describe, expect, test} from 'bun:test';
 import {firstValueFrom, toArray} from 'rxjs';
 import {
+  CancellationError,
+  HttpStatusError,
   Paginator,
   Protocol,
   Request,
@@ -274,5 +276,87 @@ describe('pagination error propagation (ASYNC-13)', () => {
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toBe(failure);
+  });
+});
+
+async function collectUntilTerminal<T>(
+  source$: ReturnType<typeof pageItems$<T>>,
+  onNext?: (item: T, count: number) => void,
+): Promise<{items: T[]; errors: unknown[]; completed: boolean}> {
+  const items: T[] = [];
+  const errors: unknown[] = [];
+  let completed = false;
+  await new Promise<void>(resolve => {
+    source$.subscribe({
+      next(item) {
+        items.push(item);
+        onNext?.(item, items.length);
+      },
+      error(err: unknown) {
+        errors.push(err);
+        resolve();
+      },
+      complete() {
+        completed = true;
+        resolve();
+      },
+    });
+  });
+  return {items, errors, completed};
+}
+
+describe('pagination HTTP status errors and aborts (ASYNC-13)', () => {
+  test('an HTTP 500 on page 2 errors pageItems$ with HttpStatusError instead of completing', async () => {
+    const transport: Transport = {
+      send(req: Request): Promise<Response> {
+        const page = Number(req.url.searchParams.get('page') ?? '1');
+        return Promise.resolve(
+          Response.newBuilder()
+            .request(req)
+            .status(Status.of(page >= 2 ? 500 : 200))
+            .protocol(Protocol.HTTP_1_1)
+            .build(),
+        );
+      },
+      close: () => Promise.resolve(),
+    };
+    const paginator = new Paginator({
+      transport,
+      initialRequest: createInitialRequest(),
+      strategy: createTwoPageStrategy(),
+    });
+
+    const result = await collectUntilTerminal(pageItems$(paginator));
+
+    expect(result.items).toEqual(['item_1_1', 'item_1_2']);
+    expect(result.completed).toBe(false);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toBeInstanceOf(HttpStatusError);
+    expect((result.errors[0] as HttpStatusError).status).toBe(500);
+  });
+
+  test('aborting the paginator signal between pages errors pageItems$ with CancellationError instead of completing', async () => {
+    const controller = new AbortController();
+    const {transport, getSendCount} = createMockTransport();
+    const paginator = new Paginator({
+      transport,
+      initialRequest: createInitialRequest(),
+      strategy: createTwoPageStrategy(),
+      signal: controller.signal,
+    });
+
+    const result = await collectUntilTerminal(
+      pageItems$(paginator),
+      (_i, n) => {
+        if (n === 2) controller.abort('rx abort');
+      },
+    );
+
+    expect(result.items).toEqual(['item_1_1', 'item_1_2']);
+    expect(getSendCount()).toBe(1);
+    expect(result.completed).toBe(false);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toBeInstanceOf(CancellationError);
+    expect((result.errors[0] as CancellationError).cause).toBe('rx abort');
   });
 });

@@ -11,7 +11,19 @@
 //   3. `Response.close()` cancelling active `ReadableStream` bodies upon advance, early break, or completion.
 import assert from 'node:assert/strict';
 import {describe, it} from 'node:test';
-import {Page, pageInfo, Paginator, Request} from '@dexpace/core';
+import {
+  CancellationError,
+  HttpStatusError,
+  Page,
+  pageInfo,
+  PaginationError,
+  Paginator,
+  Protocol,
+  Request,
+  Response,
+  Status,
+  TransportFailureError,
+} from '@dexpace/core';
 import {
   FakeTransport,
   countingResponse,
@@ -56,7 +68,7 @@ describe('Page explicit resource management on Node (PAGE-3, PAGE-12)', () => {
   });
 });
 
-describe('Paginator iteration and cancellation on Node (PAGE-1, PAGE-25, PAGE-26)', () => {
+describe('Paginator iteration, status errors, and cancellation on Node (PAGE-1, PAGE-25, PAGE-26)', () => {
   it('walks pages and items, closing responses before yielding items (PAGE-11)', async () => {
     const closed = [];
     const r1 = countingResponse({body: '{}', onCancel: () => closed.push(0)});
@@ -100,11 +112,16 @@ describe('Paginator iteration and cancellation on Node (PAGE-1, PAGE-25, PAGE-26
     assert.equal(transport.sendCount, 2);
   });
 
-  it('stops walk at page boundary on abort, threading AbortSignal (PAGE-25, PAGE-26)', async () => {
+  it('stops walk at page boundary on abort, closes the held page, and throws CancellationError (PAGE-25, PAGE-26)', async () => {
     const controller = new AbortController();
-    const responses = Array.from(
-      {length: 10},
-      () => countingResponse(200).response,
+    const reason = new Error('node abort');
+    const closed = [];
+    const responses = Array.from({length: 10}, (_, index) =>
+      countingResponse({
+        status: 200,
+        body: '{}',
+        onCancel: () => closed.push(index),
+      }),
     );
     const transport = new FakeTransport(responses);
 
@@ -127,18 +144,227 @@ describe('Paginator iteration and cancellation on Node (PAGE-1, PAGE-25, PAGE-26
     });
 
     let delivered = 0;
-    for await (const page of paginator.pages()) {
-      void page;
-      delivered += 1;
-      if (delivered === 2) controller.abort();
-    }
+    await assert.rejects(
+      async () => {
+        for await (const page of paginator.pages()) {
+          void page;
+          delivered += 1;
+          if (delivered === 2) controller.abort(reason);
+        }
+      },
+      err => {
+        assert.ok(err instanceof CancellationError);
+        assert.equal(err.cause, reason);
+        return true;
+      },
+    );
 
     assert.equal(delivered, 2);
+    assert.deepEqual(closed, [0, 1]);
     assert.equal(transport.sendCount, 2);
     assert.equal(transport.sentSignals.length, 2);
     assert.equal(
       transport.sentSignals.every(s => s === controller.signal),
       true,
     );
+  });
+
+  it('throws TransportFailureError when AbortSignal.timeout fires between pages on Node (XCUT-3, PAGE-26)', async () => {
+    const signal = AbortSignal.timeout(5);
+    const responses = Array.from(
+      {length: 5},
+      () => countingResponse(200).response,
+    );
+    const transport = new FakeTransport(responses);
+    const strategy = {
+      parse: async (_res, template) => pageInfo(['a', 'b'], template),
+    };
+    const initialRequest = Request.newBuilder()
+      .method('GET')
+      .url('https://api.test/items')
+      .build();
+
+    const paginator = new Paginator({
+      transport,
+      strategy,
+      initialRequest,
+      signal,
+    });
+
+    const waitForAbort = () =>
+      signal.aborted
+        ? Promise.resolve()
+        : new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              reject(new Error('timed out waiting for AbortSignal.timeout'));
+            }, 5_000);
+            signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              {once: true},
+            );
+          });
+
+    const seen = [];
+    await assert.rejects(
+      async () => {
+        for await (const item of paginator.items()) {
+          seen.push(item);
+          if (seen.length === 2) {
+            await waitForAbort();
+          }
+        }
+      },
+      err => {
+        assert.ok(err instanceof TransportFailureError);
+        assert.ok(!(err instanceof CancellationError));
+        assert.equal(err.cause?.name, 'TimeoutError');
+        return true;
+      },
+    );
+
+    assert.deepEqual(seen, ['a', 'b']);
+    assert.equal(transport.sendCount, 1);
+  });
+
+  it('rejects non-2xx HTTP 500 on page 2 with HttpStatusError, drains/closes response, and skips strategy', async () => {
+    const initialRequest = Request.newBuilder()
+      .method('GET')
+      .url('https://api.test/items?page=1')
+      .build();
+
+    let page1Closed = false;
+    const r1 = countingResponse({
+      status: 200,
+      body: '{}',
+      onCancel: () => {
+        page1Closed = true;
+      },
+    });
+    let page2Released = false;
+    const r2 = Response.newBuilder()
+      .request(initialRequest)
+      .protocol(Protocol.HTTP_1_1)
+      .status(Status.of(500))
+      .body(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('server exploded'));
+          },
+          pull(controller) {
+            page2Released = true;
+            controller.close();
+          },
+        }),
+      )
+      .build();
+
+    const transport = new FakeTransport([r1, r2]);
+    let parseCount = 0;
+    const strategy = {
+      parse: async (_res, template) => {
+        parseCount += 1;
+        return pageInfo(
+          [`item-${parseCount}`],
+          parseCount === 1 ? template : undefined,
+        );
+      },
+    };
+
+    const paginator = new Paginator({
+      transport,
+      strategy,
+      initialRequest,
+    });
+
+    const seen = [];
+    await assert.rejects(
+      async () => {
+        for await (const item of paginator.items()) {
+          seen.push(item);
+        }
+      },
+      err => {
+        assert.ok(err instanceof HttpStatusError);
+        assert.equal(err.status, 500);
+        assert.equal(err.preview(), 'server exploded');
+        return true;
+      },
+    );
+
+    assert.deepEqual(seen, ['item-1']);
+    assert.equal(parseCount, 1);
+    assert.equal(page1Closed, true);
+    assert.equal(page2Released, true);
+  });
+
+  it('rejects before any send when the signal is already aborted on Node (PAGE-25, PAGE-26)', async () => {
+    const controller = new AbortController();
+    const reason = new Error('pre-aborted');
+    controller.abort(reason);
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const paginator = new Paginator({
+      transport,
+      initialRequest: Request.newBuilder()
+        .method('GET')
+        .url('https://api.test/items')
+        .build(),
+      strategy: {
+        parse: async () => pageInfo(['x']),
+      },
+      signal: controller.signal,
+    });
+
+    await assert.rejects(
+      async () => {
+        for await (const item of paginator.items()) {
+          void item;
+        }
+      },
+      err => {
+        assert.ok(err instanceof CancellationError);
+        assert.equal(err.cause, reason);
+        return true;
+      },
+    );
+
+    assert.equal(transport.sendCount, 0);
+  });
+
+  it('rejects non-2xx non-error status (302) with PaginationError and closes response without calling strategy', async () => {
+    const {response, cancelCount} = countingResponse(302);
+    let parseCalls = 0;
+    const paginator = new Paginator({
+      transport: new FakeTransport([response]),
+      initialRequest: Request.newBuilder()
+        .method('GET')
+        .url('https://api.test/items')
+        .build(),
+      strategy: {
+        parse: async () => {
+          parseCalls += 1;
+          return pageInfo(['x']);
+        },
+      },
+    });
+
+    await assert.rejects(
+      async () => {
+        for await (const page of paginator.pages()) {
+          void page;
+        }
+      },
+      err => {
+        assert.ok(err instanceof PaginationError);
+        assert.match(err.message, /302/);
+        return true;
+      },
+    );
+
+    assert.equal(parseCalls, 0);
+    assert.equal(cancelCount(), 1);
   });
 });

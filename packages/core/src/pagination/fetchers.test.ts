@@ -4,6 +4,8 @@
 // undefined page terminates; a fetcher builds a page it does not close), PAGE-35 (one shared mutable options
 // instance threaded through every call).
 import {expect, test} from 'bun:test';
+import {HttpStatusError} from '../body/http-status-error.js';
+import {CancellationError} from '../seams/transport.js';
 import {Page} from './page.js';
 import {PaginationError} from './errors.js';
 import {paginateWithFetchers, type PagingOptions} from './fetchers.js';
@@ -329,4 +331,46 @@ test('a close failure while advancing stops the walk before next fetch (PAGE-12,
 
   expect(caught).toBe(closePreviousFailure);
   expect(nextCalls).toBe(0);
+});
+
+test('HttpStatusError and CancellationError thrown by fetchers propagate unwrapped and close held pages (PAGE-28)', async () => {
+  const statusError = new HttpStatusError(500, undefined, undefined);
+  let page1Closed = false;
+  const statusIterable = paginateWithFetchers<string>({
+    first: () =>
+      Promise.resolve({
+        page: fakePage(['a'], () => {
+          page1Closed = true;
+        }),
+        nextLink: '/p2',
+      }),
+    next: () => Promise.reject(statusError),
+  });
+
+  let caughtStatus: unknown;
+  try {
+    for await (const _page of statusIterable) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caughtStatus = e;
+  }
+  expect(caughtStatus).toBe(statusError);
+  expect(page1Closed).toBe(true);
+
+  const cancelError = new CancellationError('aborted');
+  const cancelIterable = paginateWithFetchers<string>({
+    first: () => Promise.reject(cancelError),
+    next: () => Promise.resolve(undefined),
+  });
+
+  let caughtCancel: unknown;
+  try {
+    for await (const _page of cancelIterable) {
+      /* drain */
+    }
+  } catch (e: unknown) {
+    caughtCancel = e;
+  }
+  expect(caughtCancel).toBe(cancelError);
 });
