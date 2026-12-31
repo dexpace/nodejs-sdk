@@ -422,10 +422,9 @@ describe('Cursor request substitution across forks (PIPE-14, PIPE-16)', () => {
 
     // PIPE-14's stickiness is global to the call, not scoped to the fork that substituted: PIPE-16's
     // "forks advance independently" is about cursor position, not about request isolation.
-    expect(transport.calls.map(call => call.request)).toEqual([
-      substituted,
-      substituted,
-    ]);
+    expect(transport.calls).toHaveLength(2);
+    expect(transport.calls[0]?.request).toBe(substituted);
+    expect(transport.calls[1]?.request).toBe(substituted);
   });
 });
 
@@ -463,10 +462,8 @@ describe('Cursor fork (PIPE-15, PIPE-16, PIPE-17)', () => {
     expect(transport.calls).toHaveLength(2);
     // PIPE-17: the caller's per-call options are carried unchanged across every re-drive fork and threaded
     // into each terminal dispatch -- shared by reference, never copied-and-diverged per fork.
-    expect(transport.calls.map(call => call.options)).toEqual([
-      options,
-      options,
-    ]);
+    expect(transport.calls[0]?.options).toBe(options);
+    expect(transport.calls[1]?.options).toBe(options);
   });
 });
 

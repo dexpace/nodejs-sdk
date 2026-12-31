@@ -122,7 +122,8 @@ describe('statusMappingStep inside a recovery chain (RECOV-15, RECOV-7)', () => 
     expect(error).toBeInstanceOf(HttpStatusError);
     expect((error as HttpStatusError).status).toBe(404);
     expect((error as HttpStatusError).preview()).toBe('nope');
-    expect(seen).toEqual([result]);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBe(result);
   });
 
   test('a 200 passes through the chain as a Success carrying the same response', async () => {
