@@ -209,7 +209,7 @@ function emitBodyCaptureFailure(
  *
  * @public
  */
-export const LOGGING_STEP_TYPE: unique symbol = Symbol('dexpace.logging');
+export const LOGGING_STEP_TYPE: unique symbol = Symbol.for('dexpace.logging');
 
 interface EmitContext {
   readonly logger: Logger;

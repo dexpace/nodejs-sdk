@@ -1,5 +1,59 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/http/errors.ts
+type ErrorConstructorLike = (abstract new (...args: never[]) => Error) & {
+  readonly prototype: object;
+};
+
+/**
+ * Brands an SDK error class with a cross-realm `Symbol.for(...)` marker on its prototype and
+ * installs a per-class `[Symbol.hasInstance]` handler so `instanceof` (and the `is*Error` guards
+ * built on it) keep working when two copies of `@dexpace/core` are loaded in the same process.
+ *
+ * The brand key MUST be an explicit string literal rather than `ctor.name`, because minifiers
+ * mangle class names and could otherwise break cross-copy matching or collide distinct classes
+ * across bundles.
+ *
+ * Because subclasses inherit a superclass's `static [Symbol.hasInstance]`, every SDK error class
+ * calls this helper inside its own `static {}` block with its own brand key while inheriting
+ * ancestor prototype brands automatically through the prototype chain. When `this !== ctor` (for
+ * example, a caller defines `class MyError extends IoError {}` without overriding
+ * `[Symbol.hasInstance]`), the handler delegates to `Function.prototype[Symbol.hasInstance]` so
+ * normal prototype-chain `instanceof` semantics still hold for downstream subclasses.
+ *
+ * Installed inside `static {}` rather than via a `static [Symbol.hasInstance]` method so emitted
+ * `.d.ts` files and API Extractor reports stay unchanged while bundlers with `"sideEffects": false`
+ * retain the brand on every class they keep.
+ *
+ * @internal
+ */
+export function brandErrorClass(
+  ctor: ErrorConstructorLike,
+  brandKey: string,
+): void {
+  const brand = Symbol.for(brandKey);
+  Object.defineProperty(ctor.prototype, brand, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  Object.defineProperty(ctor, Symbol.hasInstance, {
+    value(this: unknown, instance: unknown): boolean {
+      if (this !== ctor) {
+        return Function.prototype[Symbol.hasInstance].call(this, instance);
+      }
+      return (
+        typeof instance === 'object' &&
+        instance !== null &&
+        (instance as Record<symbol, unknown>)[brand] === true
+      );
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
+
 /**
  * The root of the SDK's entire error taxonomy — the "anything this SDK threw" catch-all. Every
  * error the SDK raises, domain-model or otherwise, extends this class. Every subclass sets `name`
@@ -8,6 +62,10 @@
  * @public
  */
 export class DexpaceError extends Error {
+  static {
+    brandErrorClass(this, 'dexpace.error.DexpaceError');
+  }
+
   /**
    * @param message - the human-readable failure description.
    * @param options - standard error options; pass `{cause}` when wrapping a caught error.
@@ -48,6 +106,10 @@ export function toError(value: unknown): Error {
  * @public
  */
 export class RequiredFieldError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.RequiredFieldError');
+  }
+
   /** The name of the field that was missing. */
   readonly fieldName: string;
 
@@ -83,6 +145,10 @@ function escapeControlChars(input: string): string {
  * @public
  */
 export class HeaderValidationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.HeaderValidationError');
+  }
+
   /** Whether the header's name or its value failed validation. */
   readonly kind: 'name' | 'value';
   /**
@@ -116,7 +182,11 @@ export class HeaderValidationError extends DexpaceError {
  *
  * @public
  */
-export class MediaTypeParseError extends DexpaceError {}
+export class MediaTypeParseError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.MediaTypeParseError');
+  }
+}
 
 /**
  * Thrown when a protocol identifier is not one of the recognized HTTP versions or their aliases
@@ -124,7 +194,11 @@ export class MediaTypeParseError extends DexpaceError {}
  *
  * @public
  */
-export class ProtocolParseError extends DexpaceError {}
+export class ProtocolParseError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.ProtocolParseError');
+  }
+}
 
 /**
  * Thrown when a URL cannot be constructed from what a caller supplied.
@@ -147,7 +221,11 @@ export class ProtocolParseError extends DexpaceError {}
  *
  * @public
  */
-export class UrlConstructionError extends DexpaceError {}
+export class UrlConstructionError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.UrlConstructionError');
+  }
+}
 
 /**
  * Thrown when a per-call operational override is out of range (HTTP-35).
@@ -167,7 +245,11 @@ export class UrlConstructionError extends DexpaceError {}
  *
  * @public
  */
-export class RequestOptionsValidationError extends DexpaceError {}
+export class RequestOptionsValidationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.RequestOptionsValidationError');
+  }
+}
 
 /**
  * Thrown when an ETag is unterminated, has an empty strong opaque tag, or contains a character
@@ -175,7 +257,11 @@ export class RequestOptionsValidationError extends DexpaceError {}
  *
  * @public
  */
-export class EtagParseError extends DexpaceError {}
+export class EtagParseError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.EtagParseError');
+  }
+}
 
 /**
  * Thrown when a byte range is invalid — a negative offset, a non-positive length, an overflowing
@@ -183,7 +269,11 @@ export class EtagParseError extends DexpaceError {}
  *
  * @public
  */
-export class HttpRangeValidationError extends DexpaceError {}
+export class HttpRangeValidationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.HttpRangeValidationError');
+  }
+}
 
 /**
  * Thrown when conditional-request state is contradictory — mixing the any-tag (`*`) with a concrete
@@ -191,7 +281,11 @@ export class HttpRangeValidationError extends DexpaceError {}
  *
  * @public
  */
-export class RequestConditionsValidationError extends DexpaceError {}
+export class RequestConditionsValidationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.RequestConditionsValidationError');
+  }
+}
 
 /**
  * Thrown when a request carries a body on a method whose classification forbids one — GET, HEAD,
@@ -200,6 +294,10 @@ export class RequestConditionsValidationError extends DexpaceError {}
  * @public
  */
 export class RequestBodyNotAllowedError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.RequestBodyNotAllowedError');
+  }
+
   /**
    * @param method - the method that forbids a body, named in the message.
    */

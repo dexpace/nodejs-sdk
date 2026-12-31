@@ -246,7 +246,7 @@ function effectiveTiers(
 }
 
 /** Stable identity for pillar-slot occupancy and anchor matching (PIPE-6/PIPE-18). @internal */
-export const AUTH_STEP_TYPE: unique symbol = Symbol('dexpace.auth');
+export const AUTH_STEP_TYPE: unique symbol = Symbol.for('dexpace.auth');
 
 /** AUTH-28: case-insensitive, evaluated before any token fetch or header write. */
 function requireHttps(url: URL, scheme: AuthScheme): void {

@@ -17,7 +17,11 @@ import {PipelineBuilder} from '../pipeline/builder.js';
 import type {StepDescriptor} from '../pipeline/step.js';
 import {CROSS_ORIGIN_MARKER_HEADER} from '../redirect/cross-origin.js';
 import {REDIRECT_STEP_TYPE} from '../redirect/redirect-step.js';
-import {withRedirect} from '../redirect/strip-marker-step.js';
+import {clientIdentityStep} from '../config/client-identity-step.js';
+import {
+  STRIP_MARKER_STEP_TYPE,
+  withRedirect,
+} from '../redirect/strip-marker-step.js';
 import {RETRY_STEP_TYPE} from '../retry/retry-step.js';
 import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
 import {AUTH_STEP_TYPE} from './auth-step.js';
@@ -284,5 +288,20 @@ describe('standardResilience instrumentation options (OBS-29, CTX-16)', () => {
       spanNames.filter(name => name === 'http.client.operation'),
     ).toHaveLength(2);
     expect(seen).toBe('GetUser');
+  });
+});
+
+describe('well-known step-type symbols', () => {
+  test('use Symbol.for so duplicate core copies share step identities', () => {
+    expect(Symbol.keyFor(AUTH_STEP_TYPE)).toBe('dexpace.auth');
+    expect(Symbol.keyFor(RETRY_STEP_TYPE)).toBe('dexpace.retry');
+    expect(Symbol.keyFor(REDIRECT_STEP_TYPE)).toBe('dexpace.redirect');
+    expect(Symbol.keyFor(STRIP_MARKER_STEP_TYPE)).toBe(
+      'dexpace.redirect.strip-marker',
+    );
+    expect(Symbol.keyFor(LOGGING_STEP_TYPE)).toBe('dexpace.logging');
+    expect(Symbol.keyFor(clientIdentityStep().type)).toBe(
+      'dexpace.client-identity',
+    );
   });
 });

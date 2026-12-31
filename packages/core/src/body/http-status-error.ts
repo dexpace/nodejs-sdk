@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/body/http-status-error.ts
 import {decodeBodyText, resolveCharset} from '../http/charset.js';
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 import {HttpStatusValidationError} from './errors.js';
 import type {Response} from '../http/response.js';
 import {invariant} from '../invariant.js';
@@ -24,6 +24,9 @@ const ERROR_BODY_CAP_BYTES = 1024 * 1024; // 1 MiB, HTTP-52/BODY-30
  * @public
  */
 export class HttpStatusError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.HttpStatusError');
+  }
   /**
    * The response status code, always in HTTP-11's 400-599 error band (BODY-31).
    *

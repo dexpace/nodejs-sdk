@@ -100,3 +100,60 @@ describe('DexpaceError', () => {
     expect(isDomainModelError(undefined)).toBe(false);
   });
 });
+
+describe('DexpaceError cross-copy branding', () => {
+  test('recognizes errors branded with Symbol.for across core copies without leaking enumerable keys', () => {
+    const rootBrand = Symbol.for('dexpace.error.DexpaceError');
+    const leafBrand = Symbol.for('dexpace.error.RequiredFieldError');
+
+    const own = new RequiredFieldError('url');
+    expect(Object.keys(own)).not.toContain(rootBrand);
+    expect(Object.getOwnPropertySymbols(own)).toEqual([]);
+
+    class ForeignRequiredFieldError extends Error {}
+    Object.defineProperty(ForeignRequiredFieldError.prototype, rootBrand, {
+      value: true,
+    });
+    Object.defineProperty(ForeignRequiredFieldError.prototype, leafBrand, {
+      value: true,
+    });
+    const foreign = new ForeignRequiredFieldError('url is required');
+
+    expect(foreign instanceof DexpaceError).toBe(true);
+    expect(foreign instanceof RequiredFieldError).toBe(true);
+    expect(isDomainModelError(foreign)).toBe(true);
+    expect(foreign instanceof HeaderValidationError).toBe(false);
+
+    for (const nonSdk of [
+      null,
+      undefined,
+      0,
+      'err',
+      true,
+      Symbol('x'),
+      {},
+      Object.create(null),
+      new Error('plain'),
+    ]) {
+      expect(nonSdk instanceof DexpaceError).toBe(false);
+      expect(nonSdk instanceof RequiredFieldError).toBe(false);
+    }
+  });
+
+  test('preserves instanceof for user subclasses of DexpaceError without false positives', () => {
+    class UserCustomError extends DexpaceError {}
+    class UserSubError extends UserCustomError {}
+
+    const base = new DexpaceError('base');
+    const custom = new UserCustomError('custom');
+    const sub = new UserSubError('sub');
+
+    expect(base instanceof UserCustomError).toBe(false);
+    expect(custom instanceof UserCustomError).toBe(true);
+    expect(custom instanceof UserSubError).toBe(false);
+    expect(custom instanceof DexpaceError).toBe(true);
+    expect(sub instanceof UserSubError).toBe(true);
+    expect(sub instanceof UserCustomError).toBe(true);
+    expect(sub instanceof DexpaceError).toBe(true);
+  });
+});

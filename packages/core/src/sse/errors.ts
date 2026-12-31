@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/sse/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * A misuse or precondition failure of the SSE stream facade: a second iterator on a single-pass stream
@@ -13,6 +13,10 @@ import {DexpaceError} from '../http/errors.js';
  * @public
  */
 export class SseStreamError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.SseStreamError');
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-useless-constructor -- explicit constructor required for Bun test function coverage instrumentation
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);

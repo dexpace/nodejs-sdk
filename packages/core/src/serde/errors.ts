@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/serde/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * Options common to both serde error leaves.
@@ -43,6 +43,10 @@ export interface DeserializationErrorOptions extends SerdeErrorOptions {
  * @public
  */
 export class SerializationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.SerializationError');
+  }
+
   /**
    * @param message - the human-readable failure description.
    * @param options - the chained cause.
@@ -63,6 +67,9 @@ export class SerializationError extends DexpaceError {
  * @public
  */
 export class DeserializationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.DeserializationError');
+  }
   // Declared `T | undefined` rather than `status?: number`: `exactOptionalPropertyTypes` is on, and
   // the constructor assigns a possibly-undefined value. The key must exist either way — a reader
   // checking `'status' in error` should get a straight answer.

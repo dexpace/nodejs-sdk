@@ -8,7 +8,7 @@ import {runWithRetry, type RetryConfig, type RetryDispatch} from './engine.js';
 import {retrySettings, type RetrySettings} from './settings.js';
 
 /** Stable identity for pillar-slot occupancy and anchor matching (PIPE-6/PIPE-18). */
-export const RETRY_STEP_TYPE: unique symbol = Symbol('dexpace.retry');
+export const RETRY_STEP_TYPE: unique symbol = Symbol.for('dexpace.retry');
 
 /**
  * Everything {@link retryStep} accepts. An options object rather than a bare `RetrySettings`: the

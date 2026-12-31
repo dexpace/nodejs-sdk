@@ -5,7 +5,11 @@ import {Request} from '../http/request.js';
 import type {Headers} from '../http/headers.js';
 import type {QueryParams} from '../http/query-params.js';
 import type {Method} from '../http/method.js';
-import {UrlConstructionError, DexpaceError} from '../http/errors.js';
+import {
+  UrlConstructionError,
+  DexpaceError,
+  brandErrorClass,
+} from '../http/errors.js';
 import {encodeRfc3986Component, hasLoneSurrogate} from '../http/rfc3986.js';
 
 /**
@@ -18,6 +22,9 @@ import {encodeRfc3986Component, hasLoneSurrogate} from '../http/rfc3986.js';
  * @public
  */
 export class OperationAssemblyError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.OperationAssemblyError');
+  }
   /** The path parameter the failure is about — a structured field so log aggregators need not parse the message. */
   readonly parameterName: string;
 

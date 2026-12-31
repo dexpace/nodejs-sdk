@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/io/errors.ts
-import {DexpaceError} from '../http/errors.js';
+import {DexpaceError, brandErrorClass} from '../http/errors.js';
 
 /**
  * Root of the I/O error tree (product-spec §5).
@@ -11,6 +11,10 @@ import {DexpaceError} from '../http/errors.js';
  * @public
  */
 export class IoError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.IoError');
+  }
+
   // bun's coverage tool never marks a bodiless subclass's implicit constructor as covered
   // (undercounts function coverage); an explicit forwarding constructor is instrumented
   // correctly and keeps the file above the 80% function-coverage floor without changing behavior.
@@ -27,6 +31,10 @@ export class IoError extends DexpaceError {
  * @public
  */
 export class EndOfStreamError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.EndOfStreamError');
+  }
+
   /** How many bytes the source actually delivered before ending. */
   readonly delivered: number;
   /** How many bytes the caller required. */
@@ -49,6 +57,10 @@ export class EndOfStreamError extends DexpaceError {
  * @public
  */
 export class SourceContractViolationError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.SourceContractViolationError');
+  }
+
   // See IoError's constructor above: keeps this bodiless subclass registered for bun's
   // function coverage.
   // eslint-disable-next-line @typescript-eslint/no-useless-constructor -- see comment above
@@ -65,6 +77,10 @@ export class SourceContractViolationError extends DexpaceError {
  * @public
  */
 export class ClosedResourceError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.ClosedResourceError');
+  }
+
   /** The resource that was already closed, as it appears in the message. */
   readonly resource: string;
 
@@ -81,6 +97,10 @@ export class ClosedResourceError extends DexpaceError {
  * @public
  */
 export class AllocationLimitError extends DexpaceError {
+  static {
+    brandErrorClass(this, 'dexpace.error.AllocationLimitError');
+  }
+
   /** The byte count the materialization asked for. */
   readonly requested: number;
   /** The maximum single-array allocation this runtime permits (IO-9). */
@@ -130,6 +150,10 @@ export function isIoError(
  * @public
  */
 export class TransportFailureError extends IoError {
+  static {
+    brandErrorClass(this, 'dexpace.error.TransportFailureError');
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-useless-constructor -- load-bearing for Bun function coverage (see IoError)
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
