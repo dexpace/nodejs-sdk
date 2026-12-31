@@ -10,15 +10,21 @@
 // get subtly different, and getting it wrong turns every successful read into a rejection or silently
 // holds a connection open.
 import assert from 'node:assert/strict';
-import {describe, it} from 'node:test';
+import {mkdtemp, rm, truncate, unlink, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {after, before, describe, it} from 'node:test';
+import {fileBody} from '@dexpace/body-file';
 import {
   byteArrayBody,
+  formUrlEncodedBody,
   Headers,
   materialize,
   multipartBody,
   Protocol,
   Request,
   Response,
+  serdeBody,
   Status,
   streamBody,
   stringBody,
@@ -409,5 +415,267 @@ describe('withResponseLogging over Node Web Streams (BODY-22..28)', () => {
     assert.deepEqual(await readAll(await logged.read()), [1, 2, 3]);
     assert.deepEqual([...logged.snapshot()], [1, 2, 3]);
     assert.equal(logged.error(), null);
+  });
+});
+
+describe('Body.writeTo sink ownership across every body factory on Node (BODY-1, BODY-11, BODY-13)', () => {
+  let dir;
+  let filePath;
+  let emptyPath;
+
+  const stubSerde = {
+    mediaType: 'application/json',
+    serializer: {
+      serializeToString: value => JSON.stringify(value),
+      serialize: value => new TextEncoder().encode(JSON.stringify(value)),
+      serializeInto: () => 0,
+      serializeTo: () => Promise.resolve(),
+    },
+    deserializer: {
+      deserialize: () => {
+        throw new Error('unused');
+      },
+      deserializeFrom: () => Promise.reject(new Error('unused')),
+    },
+  };
+
+  function trackingSink(overrides = {}) {
+    const record = {bytes: 0, closes: 0, aborts: 0, abortReason: undefined};
+    const sink = new WritableStream({
+      write(chunk, controller) {
+        record.bytes += chunk.byteLength;
+        return overrides.write?.(chunk, controller);
+      },
+      close() {
+        record.closes += 1;
+        return overrides.close?.();
+      },
+      abort(reason) {
+        record.aborts += 1;
+        record.abortReason = reason;
+        return overrides.abort?.(reason);
+      },
+    });
+    return {sink, record};
+  }
+
+  function erroringStream(error) {
+    return new ReadableStream({
+      start(controller) {
+        controller.enqueue(Uint8Array.from([1]));
+        controller.error(error);
+      },
+    });
+  }
+
+  function emptyStream() {
+    return new ReadableStream({
+      start(controller) {
+        controller.close();
+      },
+    });
+  }
+
+  before(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'dexpace-body-sink-node-'));
+    filePath = join(dir, 'payload.bin');
+    emptyPath = join(dir, 'empty.bin');
+    await writeFile(filePath, Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]));
+    await writeFile(emptyPath, new Uint8Array(0));
+  });
+
+  after(async () => {
+    await rm(dir, {recursive: true, force: true});
+  });
+
+  it('closes the sink once and never aborts on success for every body factory', async () => {
+    const cases = [
+      ['byteArrayBody', () => byteArrayBody(Uint8Array.from([1, 2, 3]))],
+      ['byteArrayBody (empty)', () => byteArrayBody(new Uint8Array(0))],
+      ['stringBody', () => stringBody('hello')],
+      ['stringBody (empty)', () => stringBody('')],
+      ['formUrlEncodedBody', () => formUrlEncodedBody({a: 'b'})],
+      ['formUrlEncodedBody (empty)', () => formUrlEncodedBody({})],
+      ['serdeBody', () => serdeBody({ok: true}, stubSerde)],
+      ['streamBody (unknown)', () => streamBody(streamOf([1, 2, 3]))],
+      ['streamBody (unknown, empty)', () => streamBody(emptyStream())],
+      [
+        'streamBody (exact)',
+        () => streamBody(streamOf([1, 2, 3]), undefined, 3),
+      ],
+      ['streamBody (exact, 0)', () => streamBody(emptyStream(), undefined, 0)],
+      [
+        'multipartBody',
+        () => multipartBody([{name: 'a', body: stringBody('x')}], 'B'),
+      ],
+      ['multipartBody (empty)', () => multipartBody([], 'B')],
+      [
+        'multipartBody (with fileBody part)',
+        () => multipartBody([{name: 'f', body: fileBody(filePath)}], 'B'),
+      ],
+      ['fileBody (full)', () => fileBody(filePath)],
+      ['fileBody (range)', () => fileBody(filePath, {start: 2, count: 4})],
+      ['fileBody (count: 0)', () => fileBody(filePath, {start: 0, count: 0})],
+      ['fileBody (empty file)', () => fileBody(emptyPath)],
+    ];
+
+    for (const [name, create] of cases) {
+      const body = create();
+      const {sink, record} = trackingSink();
+      await body.writeTo(sink);
+      assert.equal(record.closes, 1, `${name} must close its sink once`);
+      assert.equal(record.aborts, 0, `${name} must not abort on success`);
+      if (body.contentLength >= 0) {
+        assert.equal(
+          record.bytes,
+          body.contentLength,
+          `${name} byte count must match contentLength`,
+        );
+      }
+    }
+  });
+
+  it('fileBody().writeTo() unblocks a progress wrapper awaiting sink close on Node', async () => {
+    const body = fileBody(filePath);
+    let resolveDone;
+    const finished = new Promise(resolve => {
+      resolveDone = resolve;
+    });
+    let seenBytes = 0;
+    const progressSink = new WritableStream({
+      write(chunk) {
+        seenBytes += chunk.byteLength;
+      },
+      close() {
+        resolveDone(seenBytes);
+      },
+    });
+    await body.writeTo(progressSink);
+    let timer;
+    const total = await Promise.race([
+      finished,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('sink close() was never called')),
+          200,
+        );
+      }),
+    ]).finally(() => {
+      clearTimeout(timer);
+    });
+    assert.equal(total, 8);
+    assert.equal(progressSink.locked, false);
+  });
+
+  it('aborts the sink and never closes on producer failure across stream, multipart, and file bodies', async () => {
+    const truncPath = join(dir, 'trunc.bin');
+    await writeFile(truncPath, Uint8Array.from([1, 2, 3, 4, 5, 6]));
+    const truncBody = fileBody(truncPath);
+    await truncate(truncPath, 2);
+
+    const deletedPath = join(dir, 'deleted.bin');
+    await writeFile(deletedPath, Uint8Array.from([1, 2, 3, 4]));
+    const deletedBody = fileBody(deletedPath);
+    await unlink(deletedPath);
+
+    const cases = [
+      [
+        'streamBody (unknown, source error)',
+        streamBody(erroringStream(new Error('stream broke'))),
+      ],
+      ['streamBody (exact, short)', streamBody(streamOf([1]), undefined, 5)],
+      [
+        'multipartBody (failing part)',
+        multipartBody(
+          [{name: 'p', body: streamBody(streamOf([1]), undefined, 5)}],
+          'B',
+        ),
+      ],
+      ['fileBody (truncated)', truncBody],
+      ['fileBody (deleted)', deletedBody],
+    ];
+
+    for (const [name, body] of cases) {
+      const {sink, record} = trackingSink();
+      let caught;
+      await assert.rejects(body.writeTo(sink), error => {
+        caught = error;
+        return true;
+      });
+      assert.equal(record.aborts, 1, `${name} must abort its sink once`);
+      assert.equal(
+        record.abortReason,
+        caught,
+        `${name} must abort with the primary error`,
+      );
+      assert.equal(record.closes, 0, `${name} must never close on failure`);
+    }
+  });
+
+  it('fileBody() does not let a throwing sink.abort() mask the primary failure, and surfaces sink.close() errors', async () => {
+    const truncPath = join(dir, 'trunc-abort.bin');
+    await writeFile(truncPath, Uint8Array.from([1, 2, 3, 4, 5, 6]));
+    const truncBody = fileBody(truncPath);
+    await truncate(truncPath, 1);
+
+    const aborting = trackingSink({
+      abort() {
+        throw new Error('abort exploded');
+      },
+    });
+    await assert.rejects(
+      truncBody.writeTo(aborting.sink),
+      /short write: transferred 1 of 6 bytes/,
+    );
+    assert.equal(aborting.record.aborts, 1);
+    assert.equal(aborting.record.closes, 0);
+    assert.equal(aborting.sink.locked, false);
+
+    const failingClose = trackingSink({
+      close() {
+        throw new Error('close exploded');
+      },
+    });
+    await assert.rejects(
+      fileBody(filePath).writeTo(failingClose.sink),
+      /close exploded/,
+    );
+    assert.equal(failingClose.record.closes, 1);
+    assert.equal(failingClose.record.aborts, 0);
+    assert.equal(failingClose.sink.locked, false);
+  });
+
+  it('surfaces sink.write() failures without closing across every non-empty body factory', async () => {
+    const cases = [
+      ['byteArrayBody', () => byteArrayBody(Uint8Array.from([1]))],
+      ['stringBody', () => stringBody('hi')],
+      ['formUrlEncodedBody', () => formUrlEncodedBody({a: 'b'})],
+      ['serdeBody', () => serdeBody({a: 1}, stubSerde)],
+      ['streamBody (unknown)', () => streamBody(streamOf([1]))],
+      ['streamBody (exact)', () => streamBody(streamOf([1]), undefined, 1)],
+      [
+        'multipartBody',
+        () => multipartBody([{name: 'a', body: stringBody('x')}], 'B'),
+      ],
+      ['fileBody', () => fileBody(filePath)],
+    ];
+
+    for (const [name, create] of cases) {
+      const writeError = new Error(`write failed for ${name}`);
+      const {sink, record} = trackingSink({
+        write() {
+          throw writeError;
+        },
+      });
+      await assert.rejects(
+        create().writeTo(sink),
+        error => error === writeError,
+      );
+      assert.equal(
+        record.closes,
+        0,
+        `${name} must not close on sink write error`,
+      );
+    }
   });
 });

@@ -16,6 +16,64 @@ export interface FileBodyOptions {
   readonly count?: number;
 }
 
+interface FileSlice {
+  readonly path: string;
+  readonly start: number;
+  readonly count: number;
+}
+
+/**
+ * Runs `write` against a fresh writer over `sink`, closing it on success and aborting it on
+ * failure while releasing the lock on every exit path (Body.writeTo contract, RECOV-12).
+ */
+async function withSinkWriter(
+  sink: WritableStream<Uint8Array>,
+  write: (writer: WritableStreamDefaultWriter<Uint8Array>) => Promise<void>,
+): Promise<void> {
+  const writer = sink.getWriter();
+  try {
+    try {
+      await write(writer);
+    } catch (error: unknown) {
+      // Best-effort: abort() rejects on an already-errored stream, and a sink whose own abort()
+      // throws must not displace the primary failure (RECOV-12).
+      await writer.abort(error).catch(() => undefined);
+      throw error;
+    }
+    // On the success path a close failure IS the primary failure, so it propagates unwrapped.
+    await writer.close();
+  } finally {
+    writer.releaseLock();
+  }
+}
+
+async function streamFileSlice(
+  writer: WritableStreamDefaultWriter<Uint8Array>,
+  slice: FileSlice,
+): Promise<void> {
+  if (slice.count === 0) return;
+  let transferred = 0;
+  const stream = createReadStream(slice.path, {
+    start: slice.start,
+    end: slice.start + slice.count - 1,
+  });
+  try {
+    for await (const chunk of stream) {
+      const bytes = chunk as Buffer;
+      await writer.write(
+        new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+      );
+      transferred += bytes.byteLength;
+    }
+    invariant(
+      transferred === slice.count,
+      `short write: transferred ${String(transferred)} of ${String(slice.count)} bytes`,
+    );
+  } finally {
+    stream.destroy();
+  }
+}
+
 /**
  * Creates a file-backed request body descriptor with fail-fast construction validation (HTTP-40, BODY-11).
  *
@@ -54,35 +112,9 @@ export function fileBody(
     start,
     count,
     async writeTo(sink: WritableStream<Uint8Array>): Promise<void> {
-      const writer = sink.getWriter();
-      if (count === 0) {
-        writer.releaseLock();
-        return;
-      }
-      let transferred = 0;
-      const stream = createReadStream(path, {
-        start,
-        end: start + count - 1,
-      });
-      try {
-        for await (const chunk of stream) {
-          const bytes = chunk as Buffer;
-          await writer.write(
-            new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-          );
-          transferred += bytes.byteLength;
-        }
-        invariant(
-          transferred === count,
-          `short write: transferred ${String(transferred)} of ${String(count)} bytes`,
-        );
-      } catch (error) {
-        await writer.abort(error);
-        throw error;
-      } finally {
-        stream.destroy();
-        writer.releaseLock();
-      }
+      await withSinkWriter(sink, writer =>
+        streamFileSlice(writer, {path, start, count}),
+      );
     },
   });
 }

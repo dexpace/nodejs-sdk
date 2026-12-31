@@ -34,10 +34,10 @@ the sum check, silently producing a zero-byte upload instead of an error.
 
 - `replayable` is always `true`, and `writeTo()` opens a **fresh** handle per call, so a retry
   re-sends the same bytes (`HTTP-40`).
-- `writeTo()` does not close the sink it was handed — closing belongs to whoever created it
-  (`BODY-8`) — and aborts it on failure so a consumer sees the error rather than a silently
-  truncated stream. The read handle is destroyed on every exit path, so a failed send strands no
-  file descriptor.
+- `writeTo()` closes the sink it was handed on success and aborts it on failure (matching the
+  `Body.writeTo` contract), so a consumer waiting for `close` completes cleanly and a failed write
+  signals an error rather than a silently truncated stream. The read handle is destroyed on every
+  exit path, so a failed send strands no file descriptor.
 - A short read raises rather than reporting success (`BODY-13`).
 - Transports recognize the result **structurally**, through `body.kind === 'file'`, never an
   `instanceof` against this package: `@dexpace/transport-undici` dispatches straight off the file,

@@ -4,7 +4,7 @@
 // BODY-13 (short-write detection), BODY-12/TRANSPORT-28 (recognizable by type)
 /* eslint-disable max-lines-per-function -- file body tests need full I/O lifecycle setup */
 import {afterEach, beforeEach, describe, expect, test} from 'bun:test';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, rm, truncate, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileBody} from './file-body.js';
@@ -46,27 +46,40 @@ describe('fileBody (HTTP-40, BODY-11)', () => {
     expect(() => fileBody(filePath, {start: 100})).toThrow();
   });
 
-  test('writeTo does not close the caller-owned sink', async () => {
+  test('writeTo closes the sink on success and releases its lock (BODY-1)', async () => {
     const body = fileBody(filePath);
-    let closed = false;
+    let closes = 0;
+    let aborts = 0;
+    let completed = false;
     const sink = new WritableStream<Uint8Array>({
-      close() {
-        closed = true;
-      },
       write() {
-        // no-op: we only care about close tracking
+        // no-op: we only care about sink lifecycle tracking
+      },
+      close() {
+        closes += 1;
+        completed = true;
+      },
+      abort() {
+        aborts += 1;
       },
     });
     await body.writeTo(sink);
-    expect(closed).toBe(false);
+    expect(closes).toBe(1);
+    expect(aborts).toBe(0);
+    expect(completed).toBe(true);
+    expect(sink.locked).toBe(false);
   });
 
-  test('writeTo streams exactly the declared byte range', async () => {
+  test('writeTo streams exactly the declared byte range and closes the sink', async () => {
     const body = fileBody(filePath, {start: 2, count: 4});
     const chunks: Uint8Array[] = [];
+    let closes = 0;
     const sink = new WritableStream<Uint8Array>({
       write(chunk) {
         chunks.push(chunk);
+      },
+      close() {
+        closes += 1;
       },
     });
     await body.writeTo(sink);
@@ -78,28 +91,67 @@ describe('fileBody (HTTP-40, BODY-11)', () => {
       offset += chunk.byteLength;
     }
     expect(written).toEqual(new Uint8Array([3, 4, 5, 6]));
+    expect(closes).toBe(1);
+    expect(sink.locked).toBe(false);
   });
 
-  test('writeTo handles 0 count', async () => {
+  test('writeTo handles 0 count and closes the sink', async () => {
     const body = fileBody(filePath, {start: 0, count: 0});
     const chunks: Uint8Array[] = [];
+    let closes = 0;
+    let aborts = 0;
     const sink = new WritableStream<Uint8Array>({
       write(chunk) {
         chunks.push(chunk);
       },
+      close() {
+        closes += 1;
+      },
+      abort() {
+        aborts += 1;
+      },
     });
     await body.writeTo(sink);
     expect(chunks.length).toBe(0);
+    expect(closes).toBe(1);
+    expect(aborts).toBe(0);
+    expect(sink.locked).toBe(false);
   });
 
-  test('writeTo opens a fresh handle on each call (replayable)', async () => {
+  test('writeTo handles an empty 0-byte file and closes the sink', async () => {
+    const emptyPath = join(dir, 'empty.bin');
+    await writeFile(emptyPath, new Uint8Array(0));
+    const body = fileBody(emptyPath);
+    let closes = 0;
+    let aborts = 0;
+    const sink = new WritableStream<Uint8Array>({
+      close() {
+        closes += 1;
+      },
+      abort() {
+        aborts += 1;
+      },
+    });
+    await body.writeTo(sink);
+    expect(body.contentLength).toBe(0);
+    expect(closes).toBe(1);
+    expect(aborts).toBe(0);
+    expect(sink.locked).toBe(false);
+  });
+
+  test('writeTo opens a fresh handle on each call and closes each sink (replayable)', async () => {
     const body = fileBody(filePath);
     const first: number[] = [];
     const second: number[] = [];
+    let firstClosed = 0;
+    let secondClosed = 0;
     await body.writeTo(
       new WritableStream({
         write(c) {
           first.push(...c);
+        },
+        close() {
+          firstClosed += 1;
         },
       }),
     );
@@ -108,18 +160,138 @@ describe('fileBody (HTTP-40, BODY-11)', () => {
         write(c) {
           second.push(...c);
         },
+        close() {
+          secondClosed += 1;
+        },
       }),
     );
     expect(second).toEqual(first);
+    expect(firstClosed).toBe(1);
+    expect(secondClosed).toBe(1);
+  });
+});
+
+describe('fileBody writeTo failure paths (BODY-13, RECOV-12)', () => {
+  test('aborts the sink and never closes it when the file is truncated after construction', async () => {
+    const body = fileBody(filePath);
+    await truncate(filePath, 3);
+    let closes = 0;
+    let aborts = 0;
+    let abortReason: unknown;
+    const sink = new WritableStream<Uint8Array>({
+      write() {
+        // accept prefix bytes before EOF reveals truncation
+      },
+      close() {
+        closes += 1;
+      },
+      abort(reason) {
+        aborts += 1;
+        abortReason = reason;
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await body.writeTo(sink);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain('transferred 3 of 8 bytes');
+    expect(aborts).toBe(1);
+    expect(abortReason).toBe(caught);
+    expect(closes).toBe(0);
+    expect(sink.locked).toBe(false);
   });
 
-  test('writeTo propagates error from stream read or write', async () => {
+  test('aborts the sink and never closes it when the file is deleted after construction', async () => {
     const body = fileBody(filePath);
+    await unlink(filePath);
+    let closes = 0;
+    let aborts = 0;
+    let abortReason: unknown;
+    const sink = new WritableStream<Uint8Array>({
+      close() {
+        closes += 1;
+      },
+      abort(reason) {
+        aborts += 1;
+        abortReason = reason;
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await body.writeTo(sink);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(aborts).toBe(1);
+    expect(abortReason).toBe(caught);
+    expect(closes).toBe(0);
+    expect(sink.locked).toBe(false);
+  });
+
+  test('does not let a throwing sink.abort() displace the primary read failure (RECOV-12)', async () => {
+    const body = fileBody(filePath);
+    await truncate(filePath, 2);
+    let aborts = 0;
+    const sink = new WritableStream<Uint8Array>({
+      write() {
+        // accept prefix bytes before EOF reveals truncation
+      },
+      abort() {
+        aborts += 1;
+        throw new Error('abort failed');
+      },
+    });
+
+    await expect(body.writeTo(sink)).rejects.toThrow(
+      'short write: transferred 2 of 8 bytes',
+    );
+    expect(aborts).toBe(1);
+    expect(sink.locked).toBe(false);
+  });
+
+  test('propagates a sink.write() failure without closing the sink', async () => {
+    const body = fileBody(filePath);
+    let closes = 0;
     const sink = new WritableStream<Uint8Array>({
       write: () => {
         throw new Error('sink write error');
       },
+      close() {
+        closes += 1;
+      },
     });
     await expect(body.writeTo(sink)).rejects.toThrow('sink write error');
+    expect(closes).toBe(0);
+    expect(sink.locked).toBe(false);
+  });
+
+  test('propagates a sink.close() failure unwrapped without calling abort()', async () => {
+    const body = fileBody(filePath);
+    let closes = 0;
+    let aborts = 0;
+    const sink = new WritableStream<Uint8Array>({
+      write() {
+        // accept bytes cleanly
+      },
+      close() {
+        closes += 1;
+        throw new Error('sink close error');
+      },
+      abort() {
+        aborts += 1;
+      },
+    });
+    await expect(body.writeTo(sink)).rejects.toThrow('sink close error');
+    expect(closes).toBe(1);
+    expect(aborts).toBe(0);
+    expect(sink.locked).toBe(false);
   });
 });
