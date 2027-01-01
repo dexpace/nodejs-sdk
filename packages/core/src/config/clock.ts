@@ -46,6 +46,10 @@ export interface Clock {
    * too**: passing `durationMs` straight to `setTimeout` reintroduces the silent clamp, which turns
    * an overflowed backoff into no backoff at all and a hot loop against the upstream.
    *
+   * Fractional positive durations are rounded up with `Math.ceil()` before scheduling `setTimeout`
+   * so integer truncation cannot wake a wait early (for example, `3.9` schedules `4` ms rather than
+   * truncating to `3` ms; `0` stays `0`).
+   *
    * Cancellation is checked before the first timer and again between chunks, so a long wait aborts
    * promptly rather than at the next chunk boundary only. The abort path clears the pending timer;
    * the resolve path detaches the abort listener. Neither a pending timer nor a live listener
@@ -157,7 +161,10 @@ export async function sleepInChunks(
     );
   }
   const chunkMs = chunking?.chunkMs ?? MAX_SLEEP_MS;
-  let remaining = durationMs;
+  // `setTimeout` truncates fractional delays (e.g. `3.9` becomes `3`), which makes fractional
+  // backoff delays wake early almost every time. Round up to the next whole millisecond so
+  // `sleep(n)` waits at least `n` ms, while keeping `0` (and `-0`) normalized to `+0`.
+  let remaining = durationMs === 0 ? 0 : Math.ceil(durationMs);
   // A `do` rather than a `while`: zero must still go through ONE real timer. A resolved promise
   // settles on the microtask queue, which never lets the event loop turn, so a zero-backoff loop
   // would starve timers and I/O -- measured at 4.1 million iterations in 300ms with a pending
