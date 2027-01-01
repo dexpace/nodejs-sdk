@@ -6,10 +6,44 @@ import type {Request} from '../http/request.js';
 import type {RequestOptions} from '../http/request-options.js';
 import type {Response} from '../http/response.js';
 import {invariant} from '../invariant.js';
+import {createAsyncScopedStore} from '../observability/diagnostic-context.js';
 import type {Transport} from '../seams/transport.js';
 import {CursorAlreadyAdvancedError} from './errors.js';
 import {PILLAR_STAGES, type Stage} from './stage.js';
 import type {Next, StepContext, StepDescriptor} from './step.js';
+
+/**
+ * Tracks when a running pipeline `Cursor` is invoking its terminal `#transport.send()` call.
+ *
+ * `Runtime.send()` strips any caller-supplied REDIR-11 cross-origin marker header when a call
+ * starts from outside (#194), preventing request headers from silently disabling authentication.
+ * When one `Runtime` is nested as another's terminal transport (PIPE-26), the outer pipeline's
+ * `redirectStep` may legitimately pass that marker into the inner pipeline's `authStep`; scoping
+ * this flag to the terminal dispatch — and resetting it before any inner step runs — preserves
+ * genuine outer-to-inner redirect markers while still stripping markers on top-level and sidecar
+ * `Runtime.send()` calls.
+ */
+const internalDispatchStore = createAsyncScopedStore<boolean>();
+
+/**
+ * Reports whether execution is currently inside a `Cursor`'s terminal transport dispatch.
+ *
+ * @internal
+ */
+export function isInternalTransportDispatch(): boolean {
+  return internalDispatchStore.get() === true;
+}
+
+/**
+ * Runs `fn` outside any enclosing internal transport dispatch so sidecar `Runtime.send()` calls
+ * made from inside a step (such as a `TokenProvider` calling its own client) are sanitized as
+ * fresh external calls.
+ *
+ * @internal
+ */
+export function runAsExternalCall<T>(fn: () => T): T {
+  return internalDispatchStore.run(false, fn);
+}
 
 /**
  * Everything a `Cursor` needs, bundled into one object. Six positional parameters would fail ESLint's
@@ -97,7 +131,9 @@ export class Cursor {
     }
     if (position >= this.#steps.length) {
       // PIPE-13: exhausted -- dispatch the current in-flight request to the terminal transport.
-      return this.#transport.send(this.#request, this.#options, this.#signal);
+      return internalDispatchStore.run(true, () =>
+        this.#transport.send(this.#request, this.#options, this.#signal),
+      );
     }
     const descriptor = this.#steps[position];
     invariant(

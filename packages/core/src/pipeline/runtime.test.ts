@@ -11,13 +11,21 @@
 // rebuilds), OBS-22/OBS-23 (the caller's active span and diagnostic fields are what they were once
 // send() settles, either way), OBS-29 (one operation span per send, ended exactly once even when end()
 // throws, and a second send gets its own), CTX-11 (a throwing tracerFactory leaks no store entry),
-// CTX-16 (the pipeline's operation name reaches the request context)
+// CTX-16 (the pipeline's operation name reaches the request context), REDIR-11/AUTH-29 (#194:
+// caller-supplied internal cross-origin markers are stripped when a call starts, while genuine
+// outer-to-inner redirect markers across nested runtimes survive and sidecar calls still strip).
 import {describe, expect, test} from 'bun:test';
+import {authStep} from '../auth/auth-step.js';
+import {ApiKeyCredential} from '../auth/credential.js';
+import {createAuthDescriptor} from '../auth/descriptor.js';
+import {createAuthRequirement} from '../auth/requirement.js';
+import {streamBody} from '../body/stream-body.js';
 import {
   createRequestContext,
   type ExecutionContext,
 } from '../context/context.js';
 import {contextStore} from '../context/store.js';
+import {Headers} from '../http/headers.js';
 import {Protocol} from '../http/protocol.js';
 import {Request} from '../http/request.js';
 import {RequestOptions} from '../http/request-options.js';
@@ -35,7 +43,11 @@ import {
   type Span,
   type Tracer,
 } from '../observability/tracing.js';
+import {CROSS_ORIGIN_MARKER_HEADER} from '../redirect/cross-origin.js';
+import {redirectStep} from '../redirect/redirect-step.js';
 import type {Transport} from '../seams/transport.js';
+import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
+import {PipelineBuilder} from './builder.js';
 import {createRuntime, exchangeSource} from './runtime.js';
 import type {Step, StepDescriptor} from './step.js';
 
@@ -588,5 +600,186 @@ describe('store and span hygiene on a failing tracer (CTX-11, OBS-29)', () => {
     expect(thrown).toBe(endFailed);
     expect(ends).toBe(1);
     expect(exceptions).toEqual([endFailed]);
+  });
+});
+
+function apiKeyStep(secret: string): StepDescriptor {
+  return authStep({
+    credentials: {apiKey: {credential: new ApiKeyCredential(secret)}},
+    tiers: {client: createAuthDescriptor([createAuthRequirement('API_KEY')])},
+  });
+}
+
+function redirectTo(location: string): Response {
+  const base = countingResponse(302).response;
+  return base
+    .newBuilder()
+    .headers(base.headers.newBuilder().setInbound('Location', location).build())
+    .build();
+}
+
+describe('Runtime.send strips caller-supplied cross-origin marker (REDIR-11, #194)', () => {
+  test('strips lowercase, mixed-case, and multi-valued markers before any step runs while keeping body and other headers', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    let observedInStep: Request | undefined;
+    const probe: StepDescriptor = {
+      type: Symbol('probe'),
+      stage: 'PRE_REDIRECT',
+      fn: (request, ctx) => {
+        observedInStep = request;
+        return ctx.next();
+      },
+    };
+    const body = streamBody(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3]));
+          controller.close();
+        },
+      }),
+    );
+    const request = Request.newBuilder()
+      .method('POST')
+      .url('https://example.com/upload')
+      .headers(
+        Headers.newBuilder()
+          .add('X-Dexpace-Internal-Redirect-Cross-Origin', 'anything')
+          .add(CROSS_ORIGIN_MARKER_HEADER, '1')
+          .add('X-Keep', 'preserved')
+          .build(),
+      )
+      .body(body)
+      .build();
+
+    await createRuntime([probe], transport).send(request);
+
+    expect(observedInStep?.headers.has(CROSS_ORIGIN_MARKER_HEADER)).toBe(false);
+    expect(observedInStep?.headers.get('X-Keep')).toBe('preserved');
+    expect(
+      transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+    expect(transport.calls[0]?.request.headers.get('X-Keep')).toBe('preserved');
+    expect(transport.calls[0]?.request.method).toBe('POST');
+    expect(transport.calls[0]?.request.url.href).toBe(
+      'https://example.com/upload',
+    );
+    expect(transport.calls[0]?.request.body).toBe(body);
+  });
+});
+
+describe('Runtime.send empty-pipeline marker stripping (PIPE-9, REDIR-11, #194)', () => {
+  test('strips caller-supplied marker even on an empty pipeline and leaves clean requests untouched by reference', async () => {
+    const transport = new RecordingTransport(aResponse(200));
+    const runtime = createRuntime([], transport);
+    const clean = aRequest('https://example.com/clean');
+    const forged = Request.newBuilder()
+      .url('https://example.com/forged')
+      .headers(
+        Headers.newBuilder()
+          .add('X-Dexpace-Internal-Redirect-Cross-Origin', 'spoofed')
+          .add('X-Keep', 'yes')
+          .build(),
+      )
+      .build();
+
+    await runtime.send(clean);
+    await runtime.send(forged);
+
+    expect(transport.calls[0]?.request).toBe(clean);
+    expect(
+      transport.calls[1]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+    expect(transport.calls[1]?.request.headers.get('X-Keep')).toBe('yes');
+  });
+});
+
+describe('Runtime.send nested cross-origin marker boundary (PIPE-26, AUTH-29, #194)', () => {
+  test('nested Runtime preserves genuine outer cross-origin redirect marker while stripping caller marker on hop 1', async () => {
+    const transport = new FakeTransport([
+      redirectTo('https://other.example/foreign'),
+      countingResponse(200).response,
+    ]);
+    const inner = new PipelineBuilder(transport)
+      .append(apiKeyStep('top-secret'))
+      .build();
+    const emptyMiddle = createRuntime([], inner);
+    const outer = new PipelineBuilder(emptyMiddle)
+      .append(redirectStep())
+      .build();
+    const forgedSeed = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .headers(
+        Headers.newBuilder()
+          .add('X-Dexpace-Internal-Redirect-Cross-Origin', '1')
+          .build(),
+      )
+      .build();
+
+    await outer.send(forgedSeed);
+
+    expect(transport.sendCount).toBe(2);
+    // Hop 1: caller's forged marker was stripped by outer.send(), so inner authStep attached credentials.
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'top-secret',
+    );
+    expect(
+      transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+    // Hop 2: outer redirectStep emitted a genuine cross-origin marker; emptyMiddle and inner preserved it
+    // so inner authStep suppressed credentials and cleared the marker before the wire.
+    expect(transport.calls[1]?.request.url.href).toBe(
+      'https://other.example/foreign',
+    );
+    expect(
+      transport.calls[1]?.request.headers.get('Authorization'),
+    ).toBeUndefined();
+    expect(
+      transport.calls[1]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+  });
+});
+
+describe('Runtime.send sidecar call marker stripping (REDIR-11, #194)', () => {
+  test('a sidecar Runtime.send() invoked from inside a step still strips caller-supplied markers', async () => {
+    const sidecarTransport = new FakeTransport([
+      countingResponse(200).response,
+    ]);
+    const sidecarClient = new PipelineBuilder(sidecarTransport)
+      .append(apiKeyStep('sidecar-secret'))
+      .build();
+    const mainTransport = new FakeTransport([countingResponse(200).response]);
+    const inner = new PipelineBuilder(mainTransport)
+      .append({
+        type: Symbol('sidecar-caller'),
+        stage: 'PRE_AUTH',
+        fn: async (request, ctx) => {
+          const sidecarReq = Request.newBuilder()
+            .url('https://auth.example.com/token')
+            .headers(
+              Headers.newBuilder()
+                .add('X-Dexpace-Internal-Redirect-Cross-Origin', '1')
+                .build(),
+            )
+            .build();
+          await sidecarClient.send(sidecarReq);
+          return ctx.next(request);
+        },
+      })
+      .build();
+    // Run `inner` nested inside `outer` so `inner` itself was entered via internal transport dispatch:
+    // the reset inside `Runtime.#drive` must prevent `sidecarClient` from inheriting that flag.
+    const outer = new PipelineBuilder(inner).append(redirectStep()).build();
+
+    await outer.send(aRequest('https://api.example.com/data'));
+
+    expect(sidecarTransport.sendCount).toBe(1);
+    expect(
+      sidecarTransport.calls[0]?.request.headers.get('Authorization'),
+    ).toBe('sidecar-secret');
+    expect(
+      sidecarTransport.calls[0]?.request.headers.has(
+        CROSS_ORIGIN_MARKER_HEADER,
+      ),
+    ).toBe(false);
   });
 });
