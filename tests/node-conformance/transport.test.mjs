@@ -297,6 +297,140 @@ describe('the transport adapters on the Node runtime', () => {
         }
       });
 
+      it('reuses the connection when closing a short response whose body is still arriving (TRANSPORT-25)', async () => {
+        // Issue #153: sending 20 requests where a 28-byte body arrives 3 ms after headers and
+        // calling close() opened ~20 connections on both transports when cancel() immediately tore
+        // down the socket instead of performing a bounded drain first.
+        let connections = 0;
+        const body28 = '0123456789012345678901234567';
+        const delayedServer = createServer((_req, res) => {
+          res.writeHead(200, {
+            'content-type': 'text/plain',
+            'content-length': String(body28.length),
+          });
+          res.flushHeaders();
+          const timer = setTimeout(() => {
+            if (!res.destroyed) res.end(body28);
+          }, 3);
+          timer.unref();
+          res.on('close', () => {
+            clearTimeout(timer);
+          });
+        });
+        delayedServer.on('connection', () => {
+          connections += 1;
+        });
+        await new Promise(resolve => {
+          delayedServer.listen(0, '127.0.0.1', resolve);
+        });
+        const delayedOrigin = `http://127.0.0.1:${delayedServer.address().port}`;
+        const transport = makeTransport();
+        try {
+          for (let index = 0; index < 20; index += 1) {
+            const response = await transport.send(
+              Request.newBuilder().url(`${delayedOrigin}/short`).build(),
+            );
+            await response.close();
+          }
+          assert.ok(
+            connections <= 3,
+            `expected keep-alive reuse (<= 3 connections for 20 requests), saw ${connections}`,
+          );
+        } finally {
+          await transport.close();
+          delayedServer.closeAllConnections();
+          await new Promise(resolve => {
+            delayedServer.close(resolve);
+          });
+        }
+      });
+
+      it('bounds draining on close() for stalled and oversized response bodies (TRANSPORT-25)', async () => {
+        // Both bounds must hold on Node so bounded draining cannot reintroduce an #118-style hang:
+        // a stalled stream cancels after the time cap (~100 ms), and an oversized stream (>128 KiB)
+        // stops at the byte cap (or immediately when Content-Length exceeds it) and drops the socket.
+        const closeWaiters = new Map();
+        const drainServer = createServer((req, res) => {
+          const {pathname} = new URL(req.url ?? '/', 'http://localhost');
+          let resolveClose;
+          const closed = new Promise(resolve => {
+            resolveClose = resolve;
+          });
+          closeWaiters.set(pathname, closed);
+          if (pathname === '/stalled' || pathname === '/large-fixed') {
+            const headers = {'content-type': 'text/plain'};
+            if (pathname === '/large-fixed') {
+              headers['content-length'] = String(512 * 1024);
+            }
+            res.writeHead(200, headers);
+            res.flushHeaders();
+            const timer = setTimeout(() => {
+              if (!res.destroyed) res.end();
+            }, 10_000);
+            timer.unref();
+            res.on('close', () => {
+              clearTimeout(timer);
+              resolveClose(true);
+            });
+            return;
+          }
+          res.writeHead(200, {'content-type': 'application/octet-stream'});
+          const chunk = Buffer.alloc(32 * 1024, 65);
+          let sent = 0;
+          const interval = setInterval(() => {
+            if (res.destroyed || sent >= 64) {
+              clearInterval(interval);
+              if (!res.destroyed) res.end();
+              return;
+            }
+            sent += 1;
+            res.write(chunk);
+          }, 5);
+          interval.unref();
+          res.on('close', () => {
+            clearInterval(interval);
+            resolveClose(true);
+          });
+        });
+        await new Promise(resolve => {
+          drainServer.listen(0, '127.0.0.1', resolve);
+        });
+        const drainOrigin = `http://127.0.0.1:${drainServer.address().port}`;
+        const transport = makeTransport();
+        try {
+          for (const path of ['/stalled', '/large-chunked', '/large-fixed']) {
+            const response = await transport.send(
+              Request.newBuilder().url(`${drainOrigin}${path}`).build(),
+            );
+            const started = performance.now();
+            await response.close();
+            const elapsed = performance.now() - started;
+            assert.ok(
+              elapsed < 1_000,
+              `expected close() on ${path} to settle promptly, took ${Math.round(elapsed)}ms`,
+            );
+            await response.close(); // idempotent
+            const sawClose = await Promise.race([
+              closeWaiters.get(path),
+              new Promise(resolve => {
+                setTimeout(() => resolve(false), 500).unref();
+              }),
+            ]);
+            assert.equal(
+              sawClose,
+              true,
+              `expected server to observe socket teardown after close() on ${path}`,
+            );
+          }
+        } finally {
+          await transport.close();
+          drainServer.closeAllConnections();
+          await new Promise(resolve => {
+            drainServer.close(resolve);
+          });
+        }
+      });
+
       it('refuses an unhonourable defaultTimeoutMs at the factory (HTTP-35)', async () => {
         // Runtime-divergent, and the reason the check exists at all: `AbortSignal.timeout(1.5)` and
         // `AbortSignal.timeout(2**32)` throw `RangeError` on Node and are accepted by Bun 1.3.14,

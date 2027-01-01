@@ -20,4 +20,16 @@ export {
   mapOutboundHeaders,
   type MapOutboundHeadersOptions,
 } from './header-mapping.js';
+export {
+  DEFAULT_DRAIN_MAX_BYTES,
+  DEFAULT_DRAIN_MAX_MS,
+  drainBounded,
+  fromReadableStream,
+  parseKnownContentLength,
+  toDrainableStream,
+  type BoundedDrainOptions,
+  type ChunkReadResult,
+  type DrainOutcome,
+  type DrainableChunkSource,
+} from './response-drain.js';
 export {forkSignal, type ForkedSignal} from './signal-fork.js';

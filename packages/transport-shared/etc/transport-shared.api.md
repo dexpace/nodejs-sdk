@@ -23,10 +23,41 @@ export interface BodyPump {
     readonly readable: ReadableStream<Uint8Array>;
 }
 
+// Warning: (ae-internal-missing-underscore) The name "BoundedDrainOptions" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export interface BoundedDrainOptions {
+    readonly contentLength?: number | undefined;
+    readonly maxBytes?: number | undefined;
+    readonly maxMs?: number | undefined;
+    readonly pendingRead?: Promise<ChunkReadResult> | undefined;
+}
+
+// Warning: (ae-internal-missing-underscore) The name "ChunkReadResult" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export type ChunkReadResult = {
+    readonly done?: false | undefined;
+    readonly value: Uint8Array;
+} | {
+    readonly done: true;
+    readonly value?: unknown;
+};
+
 // Warning: (ae-internal-missing-underscore) The name "createDropLogger" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
 export function createDropLogger(mode: HeaderDropLogging): (dropped: readonly string[]) => void;
+
+// Warning: (ae-internal-missing-underscore) The name "DEFAULT_DRAIN_MAX_BYTES" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export const DEFAULT_DRAIN_MAX_BYTES: number;
+
+// Warning: (ae-internal-missing-underscore) The name "DEFAULT_DRAIN_MAX_MS" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export const DEFAULT_DRAIN_MAX_MS = 100;
 
 // Warning: (ae-internal-missing-underscore) The name "degradeInboundHeaders" should be prefixed with an underscore because the declaration is marked as @internal
 //
@@ -35,6 +66,25 @@ export function degradeInboundHeaders(raw: Iterable<readonly [string, string]>):
     headers: Headers_2;
     dropped: readonly string[];
 };
+
+// Warning: (ae-internal-missing-underscore) The name "DrainableChunkSource" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export interface DrainableChunkSource {
+    abort(reason: unknown): Promise<void> | void;
+    next(): Promise<ChunkReadResult>;
+    release?(): void;
+}
+
+// Warning: (ae-internal-missing-underscore) The name "drainBounded" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function drainBounded(source: DrainableChunkSource, reason?: unknown, options?: BoundedDrainOptions): Promise<DrainOutcome>;
+
+// Warning: (ae-internal-missing-underscore) The name "DrainOutcome" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export type DrainOutcome = 'eof' | 'limit' | 'timeout' | 'error';
 
 // Warning: (ae-internal-missing-underscore) The name "ForkedSignal" should be prefixed with an underscore because the declaration is marked as @internal
 //
@@ -49,6 +99,11 @@ export interface ForkedSignal {
 //
 // @internal
 export function forkSignal(source: AbortSignal | undefined): ForkedSignal;
+
+// Warning: (ae-internal-missing-underscore) The name "fromReadableStream" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function fromReadableStream(stream: ReadableStream<Uint8Array>): DrainableChunkSource;
 
 // Warning: (ae-internal-missing-underscore) The name "hasNoResponseBody" should be prefixed with an underscore because the declaration is marked as @internal
 //
@@ -90,6 +145,11 @@ export interface MapOutboundHeadersOptions {
 // @internal
 export function materializeBody(body: Body_2): Promise<Uint8Array<ArrayBuffer>>;
 
+// Warning: (ae-internal-missing-underscore) The name "parseKnownContentLength" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function parseKnownContentLength(headers: Headers_2): number | undefined;
+
 // Warning: (ae-internal-missing-underscore) The name "producerFailure" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal
@@ -109,6 +169,11 @@ export function requireValidDefaultTimeoutMs(value: number | undefined): void;
 //
 // @internal
 export function toDispatchFailure(error: unknown, fallbackMessage: string): Error;
+
+// Warning: (ae-internal-missing-underscore) The name "toDrainableStream" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function toDrainableStream(source: DrainableChunkSource, options?: BoundedDrainOptions): ReadableStream<Uint8Array>;
 
 // (No @packageDocumentation comment for this package)
 

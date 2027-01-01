@@ -16,14 +16,17 @@ import {
   createDropLogger,
   degradeInboundHeaders,
   forkSignal,
+  fromReadableStream,
   hasNoResponseBody,
   isMaterializable,
   mapOutboundHeaders,
   materializeBody,
+  parseKnownContentLength,
   producerFailure,
   pumpBody,
   requireValidDefaultTimeoutMs,
   toDispatchFailure,
+  toDrainableStream,
   type ForkedSignal,
   type HeaderDropLogging,
 } from '@dexpace/transport-shared';
@@ -207,10 +210,17 @@ function adaptResponse(
       // three (measured 2026-09-05) -- so forwarding `fetchResponse.body` made the SHAPE of a
       // body-less response a property of the runtime rather than of this SDK. `#exchange` releases
       // whatever handle this declines (audit #67 / #82).
+      //
+      // When a body is present, wrap it in a bounded-drain stream so `Response.close()` discards a
+      // short arriving body (<= 128 KiB, <= 100 ms) instead of cancelling immediately and tearing
+      // down a reusable HTTP/1.1 keep-alive connection (TRANSPORT-25, issue #153).
       .body(
-        hasNoResponseBody(request.method, fetchResponse.status)
+        hasNoResponseBody(request.method, fetchResponse.status) ||
+          fetchResponse.body === null
           ? null
-          : fetchResponse.body,
+          : toDrainableStream(fromReadableStream(fetchResponse.body), {
+              contentLength: parseKnownContentLength(headers),
+            }),
       )
       .build()
   );
