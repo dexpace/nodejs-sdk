@@ -43,6 +43,7 @@ import {
   FIXED_LENGTH_BODY,
   NOT_MODIFIED_ETAG,
   REPEATED_CHALLENGES,
+  startDrainFixtureServer,
   startFixtureServer,
   type TestServer,
 } from './fixtures.js';
@@ -330,6 +331,65 @@ function registerBodyRows(ctx: SuiteContext): void {
         // would fail or time out the row (BODY-15).
         await response.close();
       });
+    });
+  });
+}
+
+function registerBoundedDrainRows(ctx: SuiteContext): void {
+  describe('TRANSPORT-25: bounded drain on close() preserves keep-alive without hanging', () => {
+    test('closing a short delayed response reuses its connection across sequential sends', async () => {
+      const drainServer = await startDrainFixtureServer();
+      try {
+        await withTransport(ctx.makeTransport, async transport => {
+          for (let index = 0; index < 20; index += 1) {
+            const response = await transport.send(
+              Request.newBuilder()
+                .url(`${drainServer.url}/delayed-short`)
+                .build(),
+            );
+            await response.close();
+          }
+        });
+        expect(drainServer.connectionCount).toBeLessThanOrEqual(3);
+      } finally {
+        await drainServer.close();
+      }
+    });
+
+    test('closing a stalled response body settles promptly without hanging', async () => {
+      const drainServer = await startDrainFixtureServer();
+      try {
+        await withTransport(ctx.makeTransport, async transport => {
+          const response = await transport.send(
+            Request.newBuilder().url(`${drainServer.url}/stalled-body`).build(),
+          );
+          const started = performance.now();
+          await response.close();
+          expect(performance.now() - started).toBeLessThan(1_000);
+          await response.close();
+        });
+      } finally {
+        await drainServer.close();
+      }
+    });
+
+    test('closing an oversized response body stops draining and settles promptly', async () => {
+      const drainServer = await startDrainFixtureServer();
+      try {
+        await withTransport(ctx.makeTransport, async transport => {
+          for (const path of ['/large-chunked', '/large-fixed']) {
+            const response = await transport.send(
+              Request.newBuilder().url(`${drainServer.url}${path}`).build(),
+            );
+            const started = performance.now();
+            await response.close();
+            expect(performance.now() - started).toBeLessThan(1_000);
+            await response.close();
+          }
+        });
+      } finally {
+        await drainServer.close();
+      }
     });
   });
 }
@@ -1128,6 +1188,7 @@ export function runTransportConformanceSuite(
     registerDispatchRows(ctx);
     registerStatusRows(ctx);
     registerBodyRows(ctx);
+    registerBoundedDrainRows(ctx);
     registerProducerRows(ctx);
     registerFailureRows(ctx);
     registerPermanentFailureRows(ctx);

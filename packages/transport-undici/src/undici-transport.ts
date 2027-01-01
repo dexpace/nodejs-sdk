@@ -27,11 +27,14 @@ import {
   isMaterializable,
   mapOutboundHeaders,
   materializeBody,
+  parseKnownContentLength,
   producerFailure,
   pumpBody,
   requireValidDefaultTimeoutMs,
   toDispatchFailure,
+  toDrainableStream,
   type BodyPump,
+  type DrainableChunkSource,
   type ForkedSignal,
   type HeaderDropLogging,
 } from '@dexpace/transport-shared';
@@ -367,38 +370,52 @@ async function prepareBody(body: Body | undefined): Promise<PreparedBody> {
   };
 }
 
+const IGNORE_STREAM_ERROR = (): void => undefined;
+
 /**
- * Wraps undici's body in a web stream that reads only when pulled.
+ * Adapts undici's `BodyReadable` into a lazy pull-based chunk source.
+ *
+ * Attaches a no-op `'error'` listener up front rather than waiting for the first read: undici's
+ * `BodyReadable.destroy()` synthesizes `RequestAbortedError` and emits `'error'` whenever
+ * `endEmitted` is false, and a peer reset can emit `'error'` before the consumer touches `body`.
+ * Listening for `'error'` does not switch the stream into flowing mode (`BodyReadable.on` only
+ * flips `kReading` on `'data'`/`'readable'`), and `body[Symbol.asyncIterator]()` still surfaces
+ * `body.errored` on a read. The `typeof body.on === 'function'` guard preserves compatibility with
+ * minimal mock bodies in unit tests.
+ */
+function toUndiciChunkSource(body: Readable): DrainableChunkSource {
+  if (typeof body.on === 'function') body.on('error', IGNORE_STREAM_ERROR);
+  let chunks: AsyncIterator<Uint8Array, unknown> | undefined;
+  return {
+    next: () => {
+      chunks ??= body[Symbol.asyncIterator]() as AsyncIterator<
+        Uint8Array,
+        unknown
+      >;
+      return chunks.next();
+    },
+    abort: (reason: unknown) => {
+      body.destroy(reason instanceof Error ? reason : undefined);
+    },
+  };
+}
+
+/**
+ * Wraps undici's body in a web stream that reads only when pulled and performs a bounded drain on
+ * `cancel()` so closing a short arriving response returns its connection to the pool instead of
+ * tearing down the socket (TRANSPORT-25, issue #153).
  *
  * Deliberately not `Readable.toWeb`: Bun's adapter keeps enqueuing after the controller closes and
  * throws `ERR_INVALID_STATE` the moment a response is closed without being fully read — which is
  * exactly TRANSPORT-25's close-without-reading path. Deliberately not a `start()` that attaches a
  * `'data'` listener either: that switches the Node stream into flowing mode and buffers the whole
- * body eagerly, defeating the same requirement from the other side. Async iteration is pull-based,
- * so a chunk is read only when the consumer asks, and `cancel` destroys the underlying body, which
- * is what returns the connection to the pool.
+ * body eagerly, defeating the same requirement from the other side.
  */
-function toDemandDrivenStream(body: Readable): ReadableStream<Uint8Array> {
-  // `undefined` as the return type, not the default `any`: the done-result's `value` would
-  // otherwise destructure as `any` and defeat the type-aware lint rules.
-  const chunks = body[Symbol.asyncIterator]() as AsyncIterator<
-    Uint8Array,
-    undefined
-  >;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const {done, value} = await chunks.next();
-        if (done) controller.close();
-        else controller.enqueue(value);
-      } catch (error) {
-        controller.error(error);
-      }
-    },
-    cancel(reason) {
-      body.destroy(reason instanceof Error ? reason : undefined);
-    },
-  });
+function toDemandDrivenStream(
+  body: Readable,
+  contentLength: number | undefined,
+): ReadableStream<Uint8Array> {
+  return toDrainableStream(toUndiciChunkSource(body), {contentLength});
 }
 
 function adaptResponse(
@@ -436,7 +453,7 @@ function adaptResponse(
       .body(
         hasNoResponseBody(request.method, result.statusCode)
           ? null
-          : toDemandDrivenStream(result.body),
+          : toDemandDrivenStream(result.body, parseKnownContentLength(headers)),
       )
       .build()
   );

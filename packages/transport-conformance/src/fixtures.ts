@@ -195,6 +195,122 @@ function route(
 }
 
 /**
+ * A dedicated fixture server for TRANSPORT-25 bounded-drain tests, exposing the accepted TCP
+ * connection count so a row can assert connection reuse directly against a clean pool.
+ */
+export interface DrainTestServer extends TestServer {
+  /** Number of TCP connections accepted since the server started listening. */
+  readonly connectionCount: number;
+}
+
+/** 28-byte payload matching issue #153's reproduction scenario. */
+const DELAYED_SHORT_BODY = '0123456789012345678901234567';
+/** Delay between headers and the 28-byte body: long enough that close() runs mid-response. */
+const DELAYED_SHORT_MS = 5;
+/** Delay for stalled-body fixtures: long enough that an unbounded drain would hang the row. */
+const STALLED_BODY_MS = 10_000;
+/** Chunk size and count for the oversized streaming fixture (2 MiB total, well over 128 KiB). */
+const LARGE_CHUNK_BYTES = 32 * 1024;
+const LARGE_CHUNK_COUNT = 64;
+const LARGE_CHUNK_INTERVAL_MS = 5;
+/** Declared length for the oversized fixed-length fixture (512 KiB, strictly over 128 KiB). */
+const LARGE_FIXED_BYTES = 512 * 1024;
+
+function routeDrainFixture(pathname: string, res: ServerResponse): void {
+  if (pathname === '/delayed-short') {
+    res.writeHead(200, {
+      'content-type': 'text/plain',
+      'content-length': String(DELAYED_SHORT_BODY.length),
+    });
+    res.flushHeaders();
+    const timer = setTimeout(() => {
+      if (!res.destroyed) res.end(DELAYED_SHORT_BODY);
+    }, DELAYED_SHORT_MS);
+    timer.unref();
+    res.on('close', () => {
+      clearTimeout(timer);
+    });
+    return;
+  }
+  if (pathname === '/stalled-body' || pathname === '/large-fixed') {
+    const headers: Record<string, string> = {'content-type': 'text/plain'};
+    if (pathname === '/large-fixed') {
+      headers['content-length'] = String(LARGE_FIXED_BYTES);
+    }
+    res.writeHead(200, headers);
+    res.flushHeaders();
+    const timer = setTimeout(() => {
+      if (!res.destroyed) res.end();
+    }, STALLED_BODY_MS);
+    timer.unref();
+    res.on('close', () => {
+      clearTimeout(timer);
+    });
+    return;
+  }
+  if (pathname === '/large-chunked') {
+    res.writeHead(200, {'content-type': 'application/octet-stream'});
+    const chunk = Buffer.alloc(LARGE_CHUNK_BYTES, 65);
+    let sent = 0;
+    const interval = setInterval(() => {
+      if (res.destroyed || sent >= LARGE_CHUNK_COUNT) {
+        clearInterval(interval);
+        if (!res.destroyed) res.end();
+        return;
+      }
+      sent += 1;
+      res.write(chunk);
+    }, LARGE_CHUNK_INTERVAL_MS);
+    interval.unref();
+    res.on('close', () => {
+      clearInterval(interval);
+    });
+    return;
+  }
+  res.writeHead(404, {'content-length': '0'});
+  res.end();
+}
+
+/**
+ * Starts a fresh `node:http` server on an ephemeral port with delayed-short, stalled, and oversized
+ * body routes plus an accepted-connection counter.
+ *
+ * @returns the listening server; the caller closes it in a `finally` block.
+ */
+export function startDrainFixtureServer(): Promise<DrainTestServer> {
+  return new Promise(resolve => {
+    let connections = 0;
+    const server: Server = createServer((req, res) => {
+      routeDrainFixture(
+        new URL(req.url ?? '/', 'http://localhost').pathname,
+        res,
+      );
+    });
+    server.on('connection', () => {
+      connections += 1;
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port =
+        typeof address === 'object' && address !== null ? address.port : 0;
+      resolve({
+        url: `http://127.0.0.1:${String(port)}`,
+        get connectionCount(): number {
+          return connections;
+        },
+        close: () =>
+          new Promise<void>(done => {
+            server.closeAllConnections();
+            server.close(() => {
+              done();
+            });
+          }),
+      });
+    });
+  });
+}
+
+/**
  * Starts a local `node:http` server exposing the fixed set of endpoints every `TRANSPORT-N` assertion
  * needs, on an ephemeral port so parallel test files never collide.
  *
