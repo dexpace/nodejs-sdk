@@ -175,9 +175,10 @@ Reading that stack outward from the wire:
    `RequestConditions` are frozen at construction and reachable only through a builder, so
    case-insensitivity, multi-value ordering, header-injection defenses and method/body legality are
    fixed once and behave identically under every transport. See [`http.md`](./http.md).
-3. **Context.** `DispatchContext` promotes to `RequestContext` and then `ExchangeContext`, carrying an
-   `InstrumentationBundle` throughout. A step reads `ctx.context.kind` to know which promotion it is
-   in.
+3. **Context.** `ExecutionContext` models the three promotion stages (`DispatchContext`,
+   `RequestContext`, `ExchangeContext`), carrying an `InstrumentationBundle` throughout.
+   `Runtime.send()` promotes to `RequestContext` before running steps and to `ExchangeContext` after
+   they return, so a step sees `ctx.context.kind === 'request'`.
 4. **Pipeline.** Sixteen ordered stages; five of them pillars admitting one step each. See
    [`pipelines.md`](./pipelines.md).
 5. **Transport.** Two methods. See [`write-a-transport.md`](./write-a-transport.md).

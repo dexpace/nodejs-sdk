@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/pipeline/errors.ts
 import {DexpaceError} from '../http/errors.js';
-import type {Stage} from './stage.js';
+import {PILLAR_STAGES, type Stage} from './stage.js';
 
 /**
  * PIPE-5: installing a distinct second step onto an occupied pillar; names both types and the stage.
@@ -85,7 +85,8 @@ export class CrossStageEditError extends DexpaceError {
 }
 
 /**
- * PIPE-11/PIPE-15: a step reused an already-invoked next()/fork() continuation instead of forking again.
+ * PIPE-11/PIPE-15: a step reused an already-invoked `next()`/`fork()` continuation. Each
+ * continuation is one-shot; only pillar stages receive `ctx.fork` to mint a fresh one.
  *
  * @public
  */
@@ -94,8 +95,11 @@ export class CursorAlreadyAdvancedError extends DexpaceError {
   readonly stage: Stage;
 
   constructor(stage: Stage, options?: ErrorOptions) {
+    const guidance = PILLAR_STAGES.has(stage)
+      ? 'a re-driving pillar step must call fork() again for a fresh continuation'
+      : 'next() is one-shot and ordinary stages do not have ctx.fork (cannot re-drive the chain)';
     super(
-      `step at stage '${stage}' reused an already-invoked continuation; a re-driving step must call fork() again`,
+      `step at stage '${stage}' reused an already-invoked continuation; ${guidance}`,
       options,
     );
     this.stage = stage;
