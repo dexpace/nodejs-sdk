@@ -4,7 +4,9 @@
 // always starts from a fresh PipelineBuilder), PIPE-39 (installs exactly the pillars that exist), and
 // jointly with 5b: PIPE-2's "auth executes per redirect hop, not once for the whole call" plus
 // AUTH-29's marker-CONSUMPTION side (5b produced the marker and routed consumption here), OBS-29 +
-// CTX-16 (the preset forwards an instrumentation bundle and an operation name to the built pipeline).
+// CTX-16 (the preset forwards an instrumentation bundle and an operation name to the built pipeline),
+// REDIR-11/AUTH-28/AUTH-29 (#194: caller-supplied internal cross-origin marker headers never disable
+// authentication or bypass the HTTPS guard across any auth scheme or pipeline shape).
 import {describe, expect, test} from 'bun:test';
 import {Request} from '../http/request.js';
 import type {Response} from '../http/response.js';
@@ -16,13 +18,19 @@ import {
 import {PipelineBuilder} from '../pipeline/builder.js';
 import type {StepDescriptor} from '../pipeline/step.js';
 import {CROSS_ORIGIN_MARKER_HEADER} from '../redirect/cross-origin.js';
-import {REDIRECT_STEP_TYPE} from '../redirect/redirect-step.js';
+import {REDIRECT_STEP_TYPE, redirectStep} from '../redirect/redirect-step.js';
 import {withRedirect} from '../redirect/strip-marker-step.js';
 import {RETRY_STEP_TYPE} from '../retry/retry-step.js';
 import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
-import {AUTH_STEP_TYPE} from './auth-step.js';
-import {createBearerToken} from './credential.js';
+import {AUTH_STEP_TYPE, authStep} from './auth-step.js';
+import {
+  ApiKeyCredential,
+  BasicCredential,
+  DigestCredential,
+  createBearerToken,
+} from './credential.js';
 import {createAuthDescriptor} from './descriptor.js';
+import {PlaintextCredentialError} from './errors.js';
 import {standardResilience, type StandardResilienceOptions} from './preset.js';
 import {createAuthRequirement} from './requirement.js';
 import {LOGGING_STEP_TYPE} from '../observability/logging-step.js';
@@ -284,5 +292,228 @@ describe('standardResilience instrumentation options (OBS-29, CTX-16)', () => {
       spanNames.filter(name => name === 'http.client.operation'),
     ).toHaveLength(2);
     expect(seen).toBe('GetUser');
+  });
+});
+
+function withHeader(request: Request, name: string, value: string): Request {
+  return request
+    .newBuilder()
+    .headers(request.headers.newBuilder().add(name, value).build())
+    .build();
+}
+
+function challengeResponse(
+  status: number,
+  headerName: string,
+  headerValue: string,
+): Response {
+  const base = countingResponse(status).response;
+  return base
+    .newBuilder()
+    .headers(
+      base.headers.newBuilder().setInbound(headerName, headerValue).build(),
+    )
+    .build();
+}
+
+describe('caller-supplied cross-origin marker on standardResilience Bearer and API_KEY (REDIR-11, AUTH-29, #194)', () => {
+  test('Bearer attaches credentials on hop 1 regardless of marker casing and still suppresses on genuine cross-origin hop 2', async () => {
+    for (const [headerName, headerValue] of [
+      [CROSS_ORIGIN_MARKER_HEADER, '1'],
+      ['X-Dexpace-Internal-Redirect-Cross-Origin', 'anything'],
+    ] as const) {
+      const transport = new FakeTransport([
+        withLocation(
+          countingResponse(302).response,
+          'https://evil.example/mid',
+        ),
+        countingResponse(200).response,
+      ]);
+      const runtime = standardResilience(transport, bearerOptions());
+      const forged = withHeader(aRequest(), headerName, headerValue);
+
+      await runtime.send(forged);
+
+      expect(transport.sendCount).toBe(2);
+      expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+        'Bearer tok',
+      );
+      expect(
+        transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+      ).toBe(false);
+      // Genuine cross-origin redirect on hop 2 still suppresses credentials and clears the marker.
+      expect(
+        transport.calls[1]?.request.headers.get('Authorization'),
+      ).toBeUndefined();
+      expect(
+        transport.calls[1]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+      ).toBe(false);
+    }
+  });
+
+  test('API_KEY attaches credential despite mixed-case marker header', async () => {
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const runtime = standardResilience(transport, {
+      auth: {
+        credentials: {
+          apiKey: {
+            credential: new ApiKeyCredential('secret-key'),
+            headerName: 'X-Api-Key',
+          },
+        },
+        tiers: {
+          client: createAuthDescriptor([createAuthRequirement('API_KEY')]),
+        },
+      },
+    });
+    const forged = withHeader(
+      aRequest(),
+      'X-Dexpace-Internal-Redirect-Cross-Origin',
+      'anything',
+    );
+
+    await runtime.send(forged);
+
+    expect(transport.calls[0]?.request.headers.get('X-Api-Key')).toBe(
+      'secret-key',
+    );
+    expect(
+      transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+  });
+});
+
+describe('caller-supplied cross-origin marker on challenge schemes and HTTPS guard (REDIR-11, AUTH-28, #194)', () => {
+  test('BASIC still answers 401 challenge when caller sends marker header', async () => {
+    const transport = new FakeTransport([
+      challengeResponse(401, 'WWW-Authenticate', 'Basic realm="api"'),
+      countingResponse(200).response,
+    ]);
+    const runtime = standardResilience(transport, {
+      auth: {
+        credentials: {basic: new BasicCredential('alice', 'pw')},
+        tiers: {client: createAuthDescriptor([createAuthRequirement('BASIC')])},
+      },
+    });
+    const forged = withHeader(aRequest(), CROSS_ORIGIN_MARKER_HEADER, '1');
+
+    const response = await runtime.send(forged);
+
+    expect(response.status.code).toBe(200);
+    expect(transport.sendCount).toBe(2);
+    expect(
+      transport.calls[1]?.request.headers
+        .get('Authorization')
+        ?.startsWith('Basic '),
+    ).toBe(true);
+    expect(
+      transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
+  });
+
+  test('DIGEST still answers 401 challenge when caller sends mixed-case marker header', async () => {
+    const transport = new FakeTransport([
+      challengeResponse(
+        401,
+        'WWW-Authenticate',
+        'Digest realm="api", nonce="abc", qop="auth", algorithm=SHA-256',
+      ),
+      countingResponse(200).response,
+    ]);
+    const runtime = standardResilience(transport, {
+      auth: {
+        credentials: {digest: new DigestCredential('alice', 'pw')},
+        tiers: {
+          client: createAuthDescriptor([createAuthRequirement('DIGEST')]),
+        },
+      },
+    });
+    const forged = withHeader(
+      aRequest(),
+      'X-Dexpace-Internal-Redirect-Cross-Origin',
+      'anything',
+    );
+
+    const response = await runtime.send(forged);
+
+    expect(response.status.code).toBe(200);
+    expect(transport.sendCount).toBe(2);
+    expect(
+      transport.calls[1]?.request.headers
+        .get('Authorization')
+        ?.startsWith('Digest '),
+    ).toBe(true);
+  });
+});
+
+describe('caller-supplied cross-origin marker HTTPS guard and custom pipelines (REDIR-11, AUTH-28, #194)', () => {
+  test('caller-supplied marker cannot bypass the AUTH-28 HTTPS guard on plain HTTP', async () => {
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const runtime = standardResilience(transport, bearerOptions());
+    const forged = withHeader(
+      aRequest('http://api.example.com/resource'),
+      CROSS_ORIGIN_MARKER_HEADER,
+      '1',
+    );
+
+    const error: unknown = await runtime.send(forged).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    );
+
+    expect(error).toBeInstanceOf(PlaintextCredentialError);
+    expect(transport.sendCount).toBe(0);
+  });
+
+  test('redirectStep + authStep and authStep alone both strip caller-supplied marker and authenticate', async () => {
+    const authConfig = bearerOptions().auth;
+    if (authConfig === undefined) throw new Error('expected authConfig');
+
+    for (const includeRedirect of [true, false]) {
+      const transport = new FakeTransport([countingResponse(200).response]);
+      const builder = new PipelineBuilder(transport);
+      if (includeRedirect) builder.append(redirectStep());
+      const runtime = builder.append(authStep(authConfig)).build();
+
+      await runtime.send(
+        withHeader(
+          aRequest(),
+          'X-Dexpace-Internal-Redirect-Cross-Origin',
+          'anything',
+        ),
+      );
+
+      expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+        'Bearer tok',
+      );
+      expect(
+        transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+      ).toBe(false);
+    }
+  });
+});
+
+describe('caller-supplied cross-origin marker on pipelines without auth (REDIR-11, #194)', () => {
+  test('a pipeline with no authStep and no stripCrossOriginMarkerStep never leaks a caller-supplied marker', async () => {
+    const transport = new FakeTransport([countingResponse(200).response]);
+    const runtime = new PipelineBuilder(transport)
+      .append({
+        type: Symbol('noop'),
+        stage: 'PRE_LOGGING',
+        fn: (_request, ctx) => ctx.next(),
+      })
+      .build();
+
+    await runtime.send(
+      withHeader(
+        aRequest(),
+        'X-Dexpace-Internal-Redirect-Cross-Origin',
+        'anything',
+      ),
+    );
+
+    expect(
+      transport.calls[0]?.request.headers.has(CROSS_ORIGIN_MARKER_HEADER),
+    ).toBe(false);
   });
 });

@@ -39,12 +39,17 @@ import assert from 'node:assert/strict';
 import {getEventListeners} from 'node:events';
 import {describe, it} from 'node:test';
 import {
+  ApiKeyCredential,
   BasicCredential,
   CancellationError,
+  Headers,
+  PipelineBuilder,
   Request,
   authStep,
   createAuthDescriptor,
   createAuthRequirement,
+  redirectStep,
+  standardResilience,
 } from '@dexpace/core';
 import {basicHandler} from '../../packages/core/dist/auth/basic.js';
 import {BearerTokenCache} from '../../packages/core/dist/auth/bearer-cache.js';
@@ -344,5 +349,105 @@ describe('single-flight cancellation over Node AbortSignal (AUTH-34)', () => {
     release(createBearerToken('t1', 10_000));
     assert.equal((await patient).token, 't1');
     assert.equal(invocations, 1);
+  });
+});
+
+describe('caller-supplied cross-origin marker stripping under Node (REDIR-11, AUTH-29, #194)', () => {
+  const marker = 'x-dexpace-internal-redirect-cross-origin';
+
+  it('strips caller-supplied marker on standardResilience while keeping genuine cross-origin suppression', async () => {
+    const hop = countingResponse(302).response;
+    const redirect = hop
+      .newBuilder()
+      .headers(
+        hop.headers
+          .newBuilder()
+          .setInbound('Location', 'https://other.example/next')
+          .build(),
+      )
+      .build();
+    const transport = new FakeTransport([
+      redirect,
+      countingResponse(200).response,
+    ]);
+    const client = standardResilience(transport, {
+      auth: {
+        credentials: {
+          apiKey: {credential: new ApiKeyCredential('node-secret')},
+        },
+        tiers: {
+          client: createAuthDescriptor([createAuthRequirement('API_KEY')]),
+        },
+      },
+    });
+    const forged = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .headers(
+        Headers.newBuilder()
+          .add('X-Dexpace-Internal-Redirect-Cross-Origin', 'anything')
+          .build(),
+      )
+      .build();
+
+    await client.send(forged);
+
+    assert.equal(transport.sendCount, 2);
+    assert.equal(
+      transport.calls[0].request.headers.get('Authorization'),
+      'node-secret',
+    );
+    assert.equal(transport.calls[0].request.headers.has(marker), false);
+    assert.equal(
+      transport.calls[1].request.headers.get('Authorization'),
+      undefined,
+    );
+    assert.equal(transport.calls[1].request.headers.has(marker), false);
+  });
+
+  it('preserves genuine outer-to-inner cross-origin markers across nested Runtimes on Node AsyncLocalStorage', async () => {
+    const hop = countingResponse(302).response;
+    const redirect = hop
+      .newBuilder()
+      .headers(
+        hop.headers
+          .newBuilder()
+          .setInbound('Location', 'https://other.example/next')
+          .build(),
+      )
+      .build();
+    const transport = new FakeTransport([
+      redirect,
+      countingResponse(200).response,
+    ]);
+    const inner = new PipelineBuilder(transport)
+      .append(
+        authStep({
+          credentials: {
+            apiKey: {credential: new ApiKeyCredential('nested-secret')},
+          },
+          tiers: {
+            client: createAuthDescriptor([createAuthRequirement('API_KEY')]),
+          },
+        }),
+      )
+      .build();
+    const outer = new PipelineBuilder(inner).append(redirectStep()).build();
+    const forged = Request.newBuilder()
+      .url('https://api.example.com/start')
+      .headers(Headers.newBuilder().add(marker, '1').build())
+      .build();
+
+    await outer.send(forged);
+
+    assert.equal(transport.sendCount, 2);
+    assert.equal(
+      transport.calls[0].request.headers.get('Authorization'),
+      'nested-secret',
+    );
+    assert.equal(
+      transport.calls[1].request.headers.get('Authorization'),
+      undefined,
+    );
+    assert.equal(transport.calls[1].request.headers.has(marker), false);
   });
 });

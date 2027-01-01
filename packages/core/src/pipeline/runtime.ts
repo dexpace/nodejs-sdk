@@ -24,9 +24,31 @@ import {
 import type {Request} from '../http/request.js';
 import type {RequestOptions} from '../http/request-options.js';
 import type {Response} from '../http/response.js';
+import {
+  clearCrossOriginMarker,
+  hasCrossOriginMarker,
+} from '../redirect/cross-origin.js';
 import type {Transport} from '../seams/transport.js';
-import {Cursor} from './cursor.js';
+import {
+  Cursor,
+  isInternalTransportDispatch,
+  runAsExternalCall,
+} from './cursor.js';
 import type {StepDescriptor} from './step.js';
+
+/**
+ * REDIR-11 (#194): drops any caller-supplied internal cross-origin marker header when a call enters
+ * the runtime from outside, so an untrusted request header cannot silently disable authentication
+ * or bypass the AUTH-28 HTTPS guard. The common case (no marker present) returns `request` by
+ * reference with a single `Map.has` check and zero allocation.
+ */
+function stripInboundCrossOriginMarker(request: Request): Request {
+  if (!hasCrossOriginMarker(request.headers)) return request;
+  return request
+    .newBuilder()
+    .headers(clearCrossOriginMarker(request.headers))
+    .build();
+}
 
 /**
  * What a built pipeline carries into every drive. `createDispatchContext` takes the `instrumentation`
@@ -214,9 +236,12 @@ export class Runtime implements Transport {
     options?: RequestOptions,
     signal?: AbortSignal,
   ): Promise<Response> {
+    const inbound = isInternalTransportDispatch()
+      ? request
+      : stripInboundCrossOriginMarker(request);
     if (this.#steps.length === 0) {
       // PIPE-9: an empty pipeline dispatches directly to the terminal transport, no cursor allocated.
-      return this.#transport.send(request, options, signal);
+      return this.#transport.send(inbound, options, signal);
     }
     // Every async-scoped store this call touches is RE-RUN around the drive rather than entered in
     // place. `runWithSnapshot(captureDiagnosticSnapshot())` re-enters the caller's OWN diagnostic
@@ -233,7 +258,7 @@ export class Runtime implements Transport {
     // (OBS-29's 1:1 binding), and this call's `trace.id`/`span.id` rode into every subsequent
     // application log through any core `Logger` (audit #67 / #80).
     return runWithSnapshot(captureDiagnosticSnapshot(), () =>
-      this.#drive(request, options, signal),
+      runAsExternalCall(() => this.#drive(inbound, options, signal)),
     );
   }
 
