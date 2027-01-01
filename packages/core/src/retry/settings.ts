@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/retry/settings.ts
+import {
+  CFG_KEY_MAX_RETRY_ATTEMPTS,
+  getGlobalConfiguration,
+} from '../config/configuration.js';
 import {hasForbiddenNameByte} from '../http/ascii-validation.js';
 import {invariant} from '../invariant.js';
 import type {BackoffSettings} from './backoff.js';
@@ -45,6 +49,27 @@ export const DEFAULT_RETRY_SETTINGS: RetrySettings = Object.freeze({
 });
 
 /**
+ * Resolves the ambient default `maxAttempts` from the process-wide configuration slot
+ * (`CFG_KEY_MAX_RETRY_ATTEMPTS`, CFG-13/CFG-14).
+ *
+ * Tolerant by design, matching `loggingStep`'s resolution of `CFG_KEY_LOG_LEVEL`: an absent, empty,
+ * non-integer, or `< 1` value falls back to `DEFAULT_RETRY_SETTINGS.maxAttempts` (3) rather than
+ * failing construction on a malformed environment variable. Explicit `maxAttempts` overrides passed
+ * in code remain strictly validated via `invariant()`.
+ *
+ * @internal
+ */
+export function resolveConfiguredMaxAttempts(): number {
+  const configured = getGlobalConfiguration().getInt(
+    CFG_KEY_MAX_RETRY_ATTEMPTS,
+    DEFAULT_RETRY_SETTINGS.maxAttempts,
+  );
+  return Number.isSafeInteger(configured) && configured >= 1
+    ? configured
+    : DEFAULT_RETRY_SETTINGS.maxAttempts;
+}
+
+/**
  * A duration this module will hand to `Clock.sleep`, or compare against elapsed time.
  *
  * Bounded below only. A ceiling of `Clock`'s `MAX_SLEEP_MS` sat here between 2026-09-02 and later
@@ -70,10 +95,15 @@ function validateDuration(label: string, value: number | undefined): void {
  * (also MUST) says reject precisely so a negative value cannot be silently reinterpreted as "use
  * default". The port takes HTTP-35's line on both surfaces.
  *
+ * When `overrides.maxAttempts` is omitted, `CFG_KEY_MAX_RETRY_ATTEMPTS` is resolved tolerantly from
+ * {@link getGlobalConfiguration} (CFG-13/CFG-14), falling back to `DEFAULT_RETRY_SETTINGS.maxAttempts`
+ * (`3`) when absent or not an integer `>= 1`.
+ *
  * The status set is defensively copied at build time so later mutation of the caller's collection
  * cannot alter policy (RECOV-34).
  *
- * @param overrides - the fields to change; everything else takes RETRY-12's default.
+ * @param overrides - the fields to change; everything else takes RETRY-12's default (with
+ *   `maxAttempts` consulting `CFG_KEY_MAX_RETRY_ATTEMPTS` in the global configuration first).
  * @returns frozen, validated settings.
  * @throws InvariantViolation for a negative or non-finite duration; a multiplier below 1.0 or
  *   non-finite; a `maxAttempts` that is not an integer >= 1; or a jitter outside [0,1].
@@ -83,7 +113,11 @@ function validateDuration(label: string, value: number | undefined): void {
 export function retrySettings(
   overrides?: Partial<RetrySettings>,
 ): RetrySettings {
-  const merged = {...DEFAULT_RETRY_SETTINGS, ...overrides};
+  const merged = {
+    ...DEFAULT_RETRY_SETTINGS,
+    ...overrides,
+    maxAttempts: overrides?.maxAttempts ?? resolveConfiguredMaxAttempts(),
+  };
   validateDuration('initialDelayMs', merged.initialDelayMs);
   validateDuration('maxDelayMs', merged.maxDelayMs);
   validateDuration('totalTimeoutMs', merged.totalTimeoutMs);

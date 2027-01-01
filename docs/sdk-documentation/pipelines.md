@@ -258,6 +258,13 @@ Retry and redirect are worth a few notes each, because both surprise people:
 - **Retry hands back a live response.** Any response the engine *discards* is closed. The response
   that ends the loop — attempt cap reached, budget spent, status not retryable — is returned live and
   unread. Ownership transfers to you (`docs/work/mvp/2026-09-04-open-items-dissolution.md` P7).
+- **Default attempt cap honours global configuration.** When `retryStep()` omits
+  `settings.maxAttempts` (and no per-call `RequestOptions.maxRetries` overrides it), it resolves
+  `CFG_KEY_MAX_RETRY_ATTEMPTS` (`DEXPACE_MAX_RETRY_ATTEMPTS`, `CFG-14`) from
+  `getGlobalConfiguration()` and falls back to `3` when absent or not an integer `>= 1`. As with
+  `DEXPACE_LOG_LEVEL` below, the global slot starts empty (`CFG-13`), so
+  `setGlobalConfiguration(defaultConfiguration())` is required for the environment variable to take
+  effect.
 - **Redirects are never followed by the transport.** Both shipped transports pin redirects off, so
   the pipeline is the single redirect authority (`TRANSPORT-1`/`TRANSPORT-2`).
 - **A non-replayable body ends a redirect.** `PIPE-40` and `REDIR-22` disagree about what should

@@ -3,10 +3,28 @@
 // Exercises: RETRY-12 (defaults), RETRY-14 (one budget, so nothing to reconcile), RETRY-27/28 (opt-in
 // total timeout, 0 disables), RETRY-41 (a negative retry count is REJECTED, not clamped -- HTTP-35
 // wins the MUST-vs-MUST collision), RETRY-42 (immutable after construction), RECOV-34 (construction
-// validation, defensive collection copies).
+// validation, defensive collection copies), CFG-13/CFG-14 (ambient CFG_KEY_MAX_RETRY_ATTEMPTS default).
 import {describe, expect, test} from 'bun:test';
+import {
+  CFG_KEY_MAX_RETRY_ATTEMPTS,
+  ConfigurationBuilder,
+  getGlobalConfiguration,
+  setGlobalConfiguration,
+  type Configuration,
+} from '../config/configuration.js';
 import {RETRYABLE_STATUSES} from './classify.js';
 import {DEFAULT_RETRY_SETTINGS, retrySettings} from './settings.js';
+
+const GLOBAL_AT_LOAD = getGlobalConfiguration();
+
+function withGlobalConfig(config: Configuration, fn: () => void): void {
+  setGlobalConfiguration(config);
+  try {
+    fn();
+  } finally {
+    setGlobalConfiguration(GLOBAL_AT_LOAD);
+  }
+}
 
 describe('defaults (RETRY-12)', () => {
   test('ship the spec defaults', () => {
@@ -25,6 +43,112 @@ describe('defaults (RETRY-12)', () => {
     expect([...DEFAULT_RETRY_SETTINGS.retryableStatuses].sort()).toEqual(
       [...RETRYABLE_STATUSES].sort(),
     );
+  });
+});
+
+describe('global configuration CFG_KEY_MAX_RETRY_ATTEMPTS (CFG-13, CFG-14)', () => {
+  test('reads CFG_KEY_MAX_RETRY_ATTEMPTS from global configuration when maxAttempts is omitted', () => {
+    withGlobalConfig(
+      new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, '1').build(),
+      () => {
+        expect(retrySettings().maxAttempts).toBe(1);
+        expect(retrySettings({fixedDelayMs: 0}).maxAttempts).toBe(1);
+        expect(DEFAULT_RETRY_SETTINGS.maxAttempts).toBe(3);
+      },
+    );
+
+    withGlobalConfig(
+      new ConfigurationBuilder()
+        .put(CFG_KEY_MAX_RETRY_ATTEMPTS, '  5  ')
+        .build(),
+      () => {
+        expect(retrySettings().maxAttempts).toBe(5);
+      },
+    );
+  });
+
+  test('resolves through layered env and normalized property seams (CFG-1, CFG-2, CFG-3)', () => {
+    const envOnly = new ConfigurationBuilder()
+      .withEnvSource(key =>
+        key === CFG_KEY_MAX_RETRY_ATTEMPTS ? '2' : undefined,
+      )
+      .build();
+    withGlobalConfig(envOnly, () => {
+      expect(retrySettings().maxAttempts).toBe(2);
+    });
+
+    const emptyEnvFallsThroughToProperty = new ConfigurationBuilder()
+      .withEnvSource(key =>
+        key === CFG_KEY_MAX_RETRY_ATTEMPTS ? '' : undefined,
+      )
+      .withPropertySource(key =>
+        key === 'dexpace.max.retry.attempts' ? '4' : undefined,
+      )
+      .build();
+    withGlobalConfig(emptyEnvFallsThroughToProperty, () => {
+      expect(retrySettings().maxAttempts).toBe(4);
+    });
+  });
+
+  test('explicit maxAttempts takes precedence and stays strictly validated', () => {
+    withGlobalConfig(
+      new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, '1').build(),
+      () => {
+        expect(retrySettings({maxAttempts: 4}).maxAttempts).toBe(4);
+        expect(() => retrySettings({maxAttempts: 0})).toThrow();
+        expect(() => retrySettings({maxAttempts: -1})).toThrow();
+      },
+    );
+  });
+});
+
+describe('global configuration CFG_KEY_MAX_RETRY_ATTEMPTS fallback (CFG-5, CFG-14)', () => {
+  test('falls back to 3 on empty, non-integer, out-of-range, or < 1 config values', () => {
+    const badValues = [
+      '',
+      '   ',
+      '0',
+      '-1',
+      '-5',
+      'abc',
+      '2.5',
+      'NaN',
+      'Infinity',
+      '99999999999999999999999',
+    ];
+    for (const raw of badValues) {
+      withGlobalConfig(
+        new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, raw).build(),
+        () => {
+          expect(retrySettings().maxAttempts).toBe(3);
+        },
+      );
+    }
+  });
+
+  test('falls back to 3 when a configuration seam throws or returns a non-positive/non-integer', () => {
+    const throwingSeam = new ConfigurationBuilder()
+      .withEnvSource(() => {
+        throw new Error('seam failure');
+      })
+      .build();
+    withGlobalConfig(throwingSeam, () => {
+      expect(retrySettings().maxAttempts).toBe(3);
+    });
+
+    for (const bad of [0, -2, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const customConfig: Configuration = {
+        getString: (_key, fallback) => fallback,
+        getRawProperty: (_key, fallback) => fallback,
+        getInt: () => bad,
+        getBoolean: (_key, fallback) => fallback,
+        getDuration: (_key, fallbackMs) => fallbackMs,
+        derive: () => customConfig,
+      };
+      withGlobalConfig(customConfig, () => {
+        expect(retrySettings().maxAttempts).toBe(3);
+      });
+    }
   });
 });
 

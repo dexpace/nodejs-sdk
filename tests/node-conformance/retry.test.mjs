@@ -27,13 +27,21 @@
 // The engine itself is `@internal` with no public subpath in `exports`, so it is reached by direct
 // `dist/` file path, per this suite's import rule.
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {describe, it} from 'node:test';
+import {fileURLToPath} from 'node:url';
 import {
   CancellationError,
+  CFG_KEY_MAX_RETRY_ATTEMPTS,
+  ConfigurationBuilder,
+  getGlobalConfiguration,
+  PipelineBuilder,
   Protocol,
   Request,
   Response,
   retryAttempts,
+  retryStep,
+  setGlobalConfiguration,
   Status,
 } from '@dexpace/core';
 import {
@@ -235,5 +243,92 @@ describe('the retry engine on the declared Node floor', () => {
     // clock cannot reach. The trail is non-empty here by construction, so before #72 this was a
     // `SuppressedError` and the assertion below was false.
     assert.ok(outcome.error instanceof CancellationError);
+  });
+});
+
+function make503Transport() {
+  let sends = 0;
+  return {
+    get sends() {
+      return sends;
+    },
+    send(request) {
+      sends += 1;
+      return Promise.resolve(
+        Response.newBuilder()
+          .request(request)
+          .protocol(Protocol.HTTP_1_1)
+          .status(Status.of(503))
+          .body(null)
+          .build(),
+      );
+    },
+    close: () => Promise.resolve(),
+  };
+}
+
+describe('retryStep global configuration on Node (CFG-13, CFG-14)', () => {
+  it('honors CFG_KEY_MAX_RETRY_ATTEMPTS via setGlobalConfiguration and keeps explicit override precedence', async () => {
+    const prior = getGlobalConfiguration();
+    setGlobalConfiguration(
+      new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, '1').build(),
+    );
+    try {
+      const configuredTransport = make503Transport();
+      const configuredRuntime = new PipelineBuilder(configuredTransport)
+        .append(retryStep({clock: zeroClock}))
+        .build();
+      const configuredResponse = await configuredRuntime.send(GET);
+      assert.equal(configuredTransport.sends, 1);
+      assert.equal(configuredResponse.status.code, 503);
+
+      const explicitTransport = make503Transport();
+      const explicitRuntime = new PipelineBuilder(explicitTransport)
+        .append(retryStep({clock: zeroClock, settings: {maxAttempts: 2}}))
+        .build();
+      const explicitResponse = await explicitRuntime.send(GET);
+      assert.equal(explicitTransport.sends, 2);
+      assert.equal(explicitResponse.status.code, 503);
+    } finally {
+      setGlobalConfiguration(prior);
+    }
+  });
+
+  it('honors DEXPACE_MAX_RETRY_ATTEMPTS from process.env in a fresh Node process', () => {
+    const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+    const script = [
+      "import {PipelineBuilder, Protocol, Request, Response, Status, defaultConfiguration, retryStep, setGlobalConfiguration} from '@dexpace/core';",
+      'setGlobalConfiguration(defaultConfiguration());',
+      'let sends = 0;',
+      'const transport = {',
+      '  async send(req) {',
+      '    sends += 1;',
+      '    return Response.newBuilder().request(req).protocol(Protocol.HTTP_1_1).status(Status.of(503)).body(null).build();',
+      '  },',
+      '  async close() {},',
+      '};',
+      'const clock = {now: () => 0, monotonic: () => 0, sleep: () => Promise.resolve()};',
+      'const runtime = new PipelineBuilder(transport).append(retryStep({clock})).build();',
+      "const res = await runtime.send(Request.newBuilder().url('https://example.com').build());",
+      'console.log(JSON.stringify({sends, status: res.status.code}));',
+    ].join('\n');
+
+    const runWithEnv = value => {
+      const env = {...process.env};
+      if (value === undefined) delete env.DEXPACE_MAX_RETRY_ATTEMPTS;
+      else env.DEXPACE_MAX_RETRY_ATTEMPTS = value;
+      const out = execFileSync(
+        process.execPath,
+        ['--input-type=module', '-e', script],
+        {cwd: repoRoot, env, encoding: 'utf8'},
+      );
+      return JSON.parse(out.trim());
+    };
+
+    assert.deepEqual(runWithEnv('1'), {sends: 1, status: 503});
+    assert.deepEqual(runWithEnv('2'), {sends: 2, status: 503});
+    assert.deepEqual(runWithEnv('0'), {sends: 3, status: 503});
+    assert.deepEqual(runWithEnv('not-a-number'), {sends: 3, status: 503});
+    assert.deepEqual(runWithEnv(undefined), {sends: 3, status: 503});
   });
 });
