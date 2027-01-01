@@ -578,4 +578,53 @@ describe('the transport adapters on the Node runtime', () => {
       });
     });
   }
+
+  describe('transport-fetch late globalThis.fetch resolution', () => {
+    it('uses the globalThis.fetch current at send time and sees restored fetch afterwards', async () => {
+      const transport = fetchTransport();
+      const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+      const request = Request.newBuilder().url(`${origin}/echo`).build();
+      try {
+        let firstCalls = 0;
+        globalThis.fetch = () => {
+          firstCalls += 1;
+          return Promise.resolve(
+            new globalThis.Response('mock-one', {status: 200}),
+          );
+        };
+        const first = await transport.send(request);
+        assert.equal(first.status.code, 200);
+        assert.equal(await first.text(), 'mock-one');
+        assert.equal(firstCalls, 1);
+
+        let secondCalls = 0;
+        globalThis.fetch = () => {
+          secondCalls += 1;
+          return Promise.resolve(
+            new globalThis.Response('mock-two', {status: 200}),
+          );
+        };
+        const second = await transport.send(request);
+        assert.equal(second.status.code, 200);
+        assert.equal(await second.text(), 'mock-two');
+        assert.equal(firstCalls, 1);
+        assert.equal(secondCalls, 1);
+      } finally {
+        if (descriptor !== undefined) {
+          Object.defineProperty(globalThis, 'fetch', descriptor);
+        } else {
+          Reflect.deleteProperty(globalThis, 'fetch');
+        }
+      }
+
+      try {
+        const live = await transport.send(request);
+        assert.equal(live.status.code, 200);
+        const echoed = JSON.parse(await live.text());
+        assert.equal(echoed.body, '');
+      } finally {
+        await transport.close();
+      }
+    });
+  });
 });

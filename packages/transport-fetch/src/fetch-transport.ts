@@ -94,7 +94,7 @@ export interface FetchTransportOptions {
    * {@link fetchTransport} rather than by the first send (HTTP-35).
    */
   readonly defaultTimeoutMs?: number;
-  /** A custom `fetch` implementation; defaults to `globalThis.fetch`. */
+  /** A custom `fetch` implementation; defaults to `globalThis.fetch`, resolved on each send. */
   readonly fetch?: FetchLike;
 }
 
@@ -216,6 +216,27 @@ function adaptResponse(
   );
 }
 
+function readGlobalFetch(): FetchLike | undefined {
+  const candidate = (globalThis as {fetch?: unknown}).fetch;
+  return typeof candidate === 'function' ? (candidate as FetchLike) : undefined;
+}
+
+/**
+ * Delegates to whatever `globalThis.fetch` holds at send time rather than capturing it at
+ * construction, so mocks or shims installed on the global after the transport is created take
+ * effect.
+ */
+function globalFetch(
+  input: string,
+  init: RequestInit & {duplex?: 'half'},
+): Promise<globalThis.Response> {
+  const current = readGlobalFetch();
+  if (current === undefined) {
+    return Promise.reject(new TypeError('globalThis.fetch is not a function'));
+  }
+  return current.call(globalThis, input, init);
+}
+
 /** Everything one dispatch needs beyond the request itself; keeps `max-params` at three. */
 interface DispatchPlan {
   readonly headers: globalThis.Headers;
@@ -233,10 +254,13 @@ class FetchTransport implements Transport {
     // Before anything else: a default no `AbortSignal.timeout()` can take is a caller error, and
     // HTTP-35 puts it where it was supplied rather than at the first send (audit #67 / #82).
     requireValidDefaultTimeoutMs(options.defaultTimeoutMs);
+    if (options.fetch === undefined && readGlobalFetch() === undefined) {
+      throw new TypeError('globalThis.fetch is not a function');
+    }
     this.#logDrops = createDropLogger(
       options.headerDropLogging ?? 'first-per-name',
     );
-    this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#fetch = options.fetch ?? globalFetch;
     this.#defaultTimeoutMs = options.defaultTimeoutMs;
   }
 
@@ -389,7 +413,8 @@ if (typeof Symbol.asyncDispose === 'symbol') {
  * @returns a transport ready to send; release it with `close()`.
  * @throws `TypeError` when `defaultTimeoutMs` is not an integer number of milliseconds in
  * `1 .. 2**32 - 1` — `AbortSignal.timeout()`'s range, and therefore the only one a per-call
- * deadline can be built from.
+ * deadline can be built from — or when `options.fetch` is omitted and `globalThis.fetch` is not a
+ * function.
  *
  * @public
  */
