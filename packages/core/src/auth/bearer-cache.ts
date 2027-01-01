@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // packages/core/src/auth/bearer-cache.ts
+import {defaultClock, type Clock} from '../config/clock.js';
 import {
   isBearerTokenExpired,
   type BearerToken,
@@ -15,6 +16,13 @@ import {getGlobalLogger} from '../observability/logger.js';
  * counter only ever increments from 0, so no post-eviction fetch can collide with it.
  */
 const NO_EVICTION_GENERATION = -1;
+
+/**
+ * How long to pause proactive expiring-zone refreshes after one fails, so a busy client does not
+ * hammer a degraded identity provider while the currently cached token is still valid. Matches
+ * Java and Azure's `tokenCycler` 3 s cooldown (AUTH-37).
+ */
+const REFRESH_FAILURE_COOLDOWN_MS = 3_000;
 
 /**
  * AUTH-37's record half: a background refresh that failed is non-fatal, and is *logged*.
@@ -50,11 +58,6 @@ export interface BearerFetch {
   readonly provider: TokenProvider;
   /** AUTH-34's refresh margin: how long before expiry a token counts as expiring. */
   readonly marginMs: number;
-  /**
-   * The injected clock reading. Never `Date.now()` inside this class — see {@link
-   * BearerTokenCache.refresh}.
-   */
-  readonly nowMs: number;
   /**
    * The calling request's cancellation.
    *
@@ -98,6 +101,33 @@ export interface BearerFetch {
  */
 async function invokeProvider(provider: TokenProvider): Promise<BearerToken> {
   return provider();
+}
+
+/**
+ * AUTH-35 runtime guard for a resolved provider token, evaluated against `receivedAt` (read AFTER
+ * the provider resolved, never before).
+ *
+ * `token` is widened at this ONE parameter boundary on purpose. `TokenProvider`'s declared return
+ * type is non-nullable, so comparing the un-widened value against null trips
+ * `@typescript-eslint/no-unnecessary-condition` from the strict-type-checked tier -- and a local
+ * variable union annotation is narrowed right back on assignment. A plain-JS caller (or a
+ * mis-typed `any` boundary) can still hand back null regardless of what the type says, so widening
+ * the parameter states that runtime intent instead of suppressing the rule.
+ */
+function validateFetchedToken(
+  token: BearerToken | null | undefined,
+  receivedAt: number,
+): BearerToken {
+  if (
+    token === null ||
+    token === undefined ||
+    isBearerTokenExpired(token, receivedAt, 0)
+  ) {
+    throw new AuthResolutionError(
+      'token provider returned a null or already-expired token',
+    ); // AUTH-35
+  }
+  return token;
 }
 
 /**
@@ -163,8 +193,15 @@ async function raceAbort(
  * @internal
  */
 export class BearerTokenCache {
+  private readonly clock: Pick<Clock, 'now'>;
   private cached: BearerToken | undefined;
   private inFlight: Promise<BearerToken> | undefined;
+  /**
+   * Clock instant (`this.clock.now()`) at which the most recent expiring-zone background refresh
+   * failed, or `undefined` when no failure cooldown is active. Cleared on any successful fetch,
+   * cache eviction, or post-eviction refresh so a recovered or dead token is never held back.
+   */
+  private lastRefreshFailureAt: number | undefined;
   /**
    * Bumped by {@link BearerTokenCache.refreshPostEviction} to supersede every fetch already in
    * flight. A superseded fetch still resolves to its own caller, but must not publish its token into
@@ -188,17 +225,31 @@ export class BearerTokenCache {
   private inFlightEvictionGeneration = NO_EVICTION_GENERATION;
 
   /**
+   * @param clock - wall-clock source for expiry evaluation and refresh-failure cooldowns. Defaults
+   *   to {@link defaultClock} (`Date.now()`). Injected on the cache rather than passed as a
+   *   pre-fetch snapshot so arrival-time expiry (AUTH-35) and failure cooldowns both read the
+   *   current clock after async provider I/O settles.
+   */
+  constructor(clock: Pick<Clock, 'now'> = defaultClock) {
+    this.clock = clock;
+  }
+
+  /**
    * AUTH-34/AUTH-37's three zones: fresh (stamp, no refresh), expiring-but-valid (stamp the stale
    * token, refresh in the background), expired or missing (await a fresh single-flight fetch).
    *
-   * @param fetchOptions - the provider, margin, injected clock reading, and call signal.
+   * @param fetchOptions - the provider, margin, and call signal.
    * @returns the token to stamp.
    * @throws AuthResolutionError when the provider yields null or an already-expired token (AUTH-35).
    */
   async stamp(fetchOptions: BearerFetch): Promise<BearerToken> {
-    const {marginMs, nowMs} = fetchOptions;
+    const nowMs = this.clock.now();
     if (this.cached !== undefined) {
-      const expiring = isBearerTokenExpired(this.cached, nowMs, marginMs);
+      const expiring = isBearerTokenExpired(
+        this.cached,
+        nowMs,
+        fetchOptions.marginMs,
+      );
       if (!expiring) return this.cached; // fresh zone: stamp, no refresh
       const expired = isBearerTokenExpired(this.cached, nowMs, 0); // AUTH-35: no margin at fetch time
       if (!expired) {
@@ -225,18 +276,14 @@ export class BearerTokenCache {
         //
         // Not raced against `fetchOptions.signal`: this refresh belongs to the cache, not to the
         // request that happened to trigger it, and it must outlive that request's cancellation.
-        void this.refresh(fetchOptions, NO_EVICTION_GENERATION).catch(
-          (error: unknown) => {
-            warnRefreshFailed(error);
-          },
-        );
+        this.scheduleBackgroundRefresh(fetchOptions.provider, nowMs);
         return stillValid;
       }
     }
     // Expired/missing zone: await a fresh single-flight fetch, but only until this caller's own
     // signal fires (AUTH-34, and `concurrency-and-async.md`'s honour-the-signal rule).
     return raceAbort(
-      () => this.refresh(fetchOptions, NO_EVICTION_GENERATION),
+      () => this.refresh(fetchOptions.provider, NO_EVICTION_GENERATION, false),
       fetchOptions.signal,
     );
   }
@@ -259,7 +306,7 @@ export class BearerTokenCache {
    * is `refreshPostEviction` rather than `refreshNow`: this call may JOIN a sibling 401's fetch, and
    * what it actually guarantees is that no fetch predating this eviction burst is ever joined.
    *
-   * @param fetchOptions - the provider, margin, injected clock reading, and call signal.
+   * @param fetchOptions - the provider, margin, and call signal.
    * @returns the freshly fetched token.
    * @throws AuthResolutionError when the provider yields null or an already-expired token (AUTH-35).
    */
@@ -288,7 +335,8 @@ export class BearerTokenCache {
     }
     this.generation += 1; // supersede every fetch already in flight
     this.inFlight = undefined; // drop the pre-401 fetch's claim on the slot before starting a new one
-    return this.refresh(fetchOptions, this.generation);
+    this.lastRefreshFailureAt = undefined;
+    return this.refresh(fetchOptions.provider, this.generation, false);
   }
 
   /**
@@ -310,20 +358,36 @@ export class BearerTokenCache {
     if (this.cached === undefined) return undefined;
     if (`Bearer ${this.cached.token}` === rejectedHeaderValue) {
       this.cached = undefined;
+      this.lastRefreshFailureAt = undefined;
       return undefined;
     }
     return this.cached;
   }
 
-  /**
-   * `nowMs` is threaded in rather than read from `Date.now()`: `stamp()` already takes an injected
-   * clock, and a refresh validating against the ambient wall clock while its caller reasons about an
-   * injected one would be a second, invisible clock — it would reject every token under synthetic
-   * time and be uncontrollable in production.
-   */
+  private inRefreshCooldown(nowMs: number): boolean {
+    if (this.lastRefreshFailureAt === undefined) return false;
+    const elapsed = nowMs - this.lastRefreshFailureAt;
+    // Guard `elapsed >= 0` against backward wall-clock steps (NTP) so a jump into the past never
+    // wedges background refreshes beyond `REFRESH_FAILURE_COOLDOWN_MS`.
+    return elapsed >= 0 && elapsed < REFRESH_FAILURE_COOLDOWN_MS;
+  }
+
+  private scheduleBackgroundRefresh(
+    provider: TokenProvider,
+    nowMs: number,
+  ): void {
+    if (this.inFlight !== undefined || this.inRefreshCooldown(nowMs)) return;
+    void this.refresh(provider, NO_EVICTION_GENERATION, true).catch(
+      (error: unknown) => {
+        warnRefreshFailed(error);
+      },
+    );
+  }
+
   private refresh(
-    fetchOptions: BearerFetch,
+    provider: TokenProvider,
     evictionGeneration: number,
+    recordFailureCooldown: boolean,
   ): Promise<BearerToken> {
     // Returns the RAW shared promise, never one raced against a caller signal. `raceAbort` is applied
     // by the two public entry points instead, so the background refresh in `stamp()` -- which belongs
@@ -334,33 +398,47 @@ export class BearerTokenCache {
     // `NO_EVICTION_GENERATION` so a later `refreshPostEviction` cannot mistake a `stamp()`-driven
     // fetch that happens to sit at the current generation for a post-eviction one and join it.
     this.inFlightEvictionGeneration = evictionGeneration;
-    const pending = invokeProvider(fetchOptions.provider)
-      .then((token: BearerToken | null | undefined) => {
-        // `token` is widened at this ONE boundary on purpose. `TokenProvider`'s declared return type
-        // is non-nullable, so comparing the un-widened value against null trips
-        // `@typescript-eslint/no-unnecessary-condition` from the strict-type-checked tier -- but
-        // AUTH-35 requires a RUNTIME guard, because a plain-JS caller (or a mis-typed `any`
-        // boundary) can hand back null regardless of what the type says. Widening states that intent
-        // instead of suppressing the rule.
-        if (
-          token === null ||
-          token === undefined ||
-          isBearerTokenExpired(token, fetchOptions.nowMs, 0)
-        ) {
-          throw new AuthResolutionError(
-            'token provider returned a null or already-expired token',
-          ); // AUTH-35
-        }
-        if (generation === this.generation) this.cached = token;
-        return token;
-      })
-      .finally(() => {
-        // Never cache a rejection (AUTH-11/AUTH-35) -- it already propagates through `finally`
-        // untouched, so no `catch` is added. Guarded on the generation so a superseded fetch cannot
-        // clear a newer fetch's slot.
-        if (generation === this.generation) this.inFlight = undefined;
-      });
+    const pending = this.executeRefresh(
+      provider,
+      generation,
+      recordFailureCooldown,
+    );
     this.inFlight = pending;
     return pending;
+  }
+
+  /**
+   * Executes one provider invocation and re-reads {@link BearerTokenCache.clock} when the token
+   * arrives (AUTH-35): validating against a pre-fetch timestamp lets a token that expired during a
+   * slow fetch slip into the cache and onto the wire. Recording the failure timestamp before
+   * clearing `inFlight` in `finally` keeps the two state transitions in the same turn so no
+   * expiring-zone caller can sneak in a duplicate refresh between them.
+   */
+  private async executeRefresh(
+    provider: TokenProvider,
+    generation: number,
+    recordFailureCooldown: boolean,
+  ): Promise<BearerToken> {
+    let settledAt: number | undefined;
+    try {
+      const fetched = await invokeProvider(provider);
+      settledAt = this.clock.now();
+      const token = validateFetchedToken(fetched, settledAt);
+      if (generation === this.generation) {
+        this.cached = token;
+        this.lastRefreshFailureAt = undefined;
+      }
+      return token;
+    } catch (error: unknown) {
+      // Never cache a rejection (AUTH-11/AUTH-35) -- record the cooldown timestamp only for a
+      // non-superseded expiring-zone background refresh, then rethrow untouched.
+      if (recordFailureCooldown && generation === this.generation) {
+        this.lastRefreshFailureAt = settledAt ?? this.clock.now();
+      }
+      throw error;
+    } finally {
+      // Guarded on the generation so a superseded fetch cannot clear a newer fetch's slot.
+      if (generation === this.generation) this.inFlight = undefined;
+    }
   }
 }

@@ -3,24 +3,27 @@
 // Exercises: XCUT-12 (hot-path credential-cache reads take no lock while valid, and refresh is
 // single-flight under a lock scoped to THIS cache -- the concurrent-coalescing tests below are the
 // SHOULD's conformance clause: "race N threads on an expiring token; assert exactly one fetch"),
-// AUTH-34 (fresh-zone hot-path read, no refresh), AUTH-35 (null/expired provider result
-// throws and is never cached; a rejecting provider propagates and is never cached), AUTH-37
-// (expiring-but-valid zone: stale value returned, background refresh fired, a FAILED background
-// refresh non-fatal and not an unhandled rejection; expired/missing zone: single-flight await,
-// concurrent callers coalesce to exactly one provider invocation; the post-eviction path
-// (`refreshPostEviction`) fetches genuinely fresh, while concurrent post-eviction refreshes still
-// coalesce onto ONE fetch), AUTH-36
-// (eviction matched on the stamped header value; the survivor is returned so the preservation clause
-// is observable), AUTH-11 (a provider error propagates through the async channel and is never
-// cached), AUTH-38 (a provider that fails SYNCHRONOUSLY still reaches the async channel, so a
-// background refresh stays non-fatal and refreshPostEviction never throws synchronously), AUTH-34's
-// cancellation shape (the shared fetch carries no caller signal; each caller races its own, and a
-// long-lived signal reused across many fetches does not accumulate abort listeners).
+// AUTH-34 (fresh-zone hot-path read, no refresh), AUTH-35 (null/expired provider result -- including
+// a token that expires while a slow fetch is in flight -- throws and is never cached; a rejecting
+// provider propagates and is never cached), AUTH-37 (expiring-but-valid zone: stale value returned,
+// background refresh fired, a FAILED background refresh is non-fatal, logged, never an unhandled
+// rejection, and pauses retries for 3 s instead of hammering the provider; expired/missing zone:
+// single-flight await, concurrent callers coalesce to exactly one provider invocation; the
+// post-eviction path (`refreshPostEviction`) fetches genuinely fresh, while concurrent
+// post-eviction refreshes still coalesce onto ONE fetch), AUTH-36 (eviction matched on the stamped
+// header value; the survivor is returned so the preservation clause is observable), AUTH-11 (a
+// provider error propagates through the async channel and is never cached), AUTH-38 (a provider
+// that fails SYNCHRONOUSLY still reaches the async channel, so a background refresh stays non-fatal
+// and refreshPostEviction never throws synchronously), AUTH-34's cancellation shape (the shared
+// fetch carries no caller signal; each caller races its own, and a long-lived signal reused across
+// many fetches does not accumulate abort listeners).
 //
-// Every `nowMs` below is injected, and the cache validates fetched tokens against that SAME injected
-// clock -- so `expiresAt` values are small synthetic epochs, not wall-clock instants. A cache that
-// reached for `Date.now()` internally would reject every one of these tokens.
+// Every clock below is injected into `BearerTokenCache`, and the cache evaluates expiry and
+// cooldowns against that SAME injected clock -- so `expiresAt` values are small synthetic epochs,
+// not wall-clock instants. A cache that reached for `Date.now()` internally would reject every one
+// of these tokens.
 import {describe, expect, test} from 'bun:test';
+import type {Clock} from '../config/clock.js';
 import {BearerTokenCache, type BearerFetch} from './bearer-cache.js';
 import {
   createBearerToken,
@@ -28,6 +31,23 @@ import {
   type TokenProvider,
 } from './credential.js';
 import {AuthResolutionError} from './errors.js';
+
+function fakeClock(initialMs = 0): {
+  readonly clock: Pick<Clock, 'now'>;
+  set: (ms: number) => void;
+  advance: (deltaMs: number) => void;
+} {
+  let current = initialMs;
+  return {
+    clock: {now: () => current},
+    set: (ms: number) => {
+      current = ms;
+    },
+    advance: (deltaMs: number) => {
+      current += deltaMs;
+    },
+  };
+}
 
 function providerReturning(token: ReturnType<typeof createBearerToken>): {
   provider: TokenProvider;
@@ -46,13 +66,9 @@ function unexpectedProvider(why: string): TokenProvider {
   return () => Promise.reject(new Error(`provider must not be called: ${why}`));
 }
 
-/** The four fetch parameters are bundled (`BearerFetch`); this keeps the call sites readable. */
-function fetchWith(
-  provider: TokenProvider,
-  marginMs: number,
-  nowMs: number,
-): BearerFetch {
-  return {provider, marginMs, nowMs, signal: undefined};
+/** The fetch parameters are bundled (`BearerFetch`); this keeps the call sites readable. */
+function fetchWith(provider: TokenProvider, marginMs: number): BearerFetch {
+  return {provider, marginMs, signal: undefined};
 }
 
 /**
@@ -81,45 +97,49 @@ async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
 
 describe('BearerTokenCache: the fresh and expiring zones (AUTH-34/AUTH-37)', () => {
   test('a fresh cached token is returned without invoking the provider (AUTH-34)', async () => {
-    const cache = new BearerTokenCache();
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
     const fresh = providerReturning(createBearerToken('t1', 10_000));
-    await cache.stamp(fetchWith(fresh.provider, 1000, 0)); // primes the cache
+    await cache.stamp(fetchWith(fresh.provider, 1000)); // primes the cache
     // nowMs=0, expiresAt=10000, margin=1000 -- not expiring.
     const result = await cache.stamp(
-      fetchWith(unexpectedProvider('the cached token is still fresh'), 1000, 0),
+      fetchWith(unexpectedProvider('the cached token is still fresh'), 1000),
     );
     expect(result.token).toBe('t1');
     expect(fresh.callCount()).toBe(1);
   });
 
   test('a token with no expiry is always in the fresh zone (AUTH-10/AUTH-34)', async () => {
-    const cache = new BearerTokenCache();
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
     await cache.stamp(
-      fetchWith(providerReturning(createBearerToken('forever')).provider, 0, 0),
+      fetchWith(providerReturning(createBearerToken('forever')).provider, 0),
     );
+    time.set(Number.MAX_SAFE_INTEGER);
     const result = await cache.stamp(
       fetchWith(
         unexpectedProvider('a token with no expiry never expires locally'),
         60_000,
-        Number.MAX_SAFE_INTEGER,
       ),
     );
     expect(result.token).toBe('forever');
   });
 
   test('expiring-but-valid: returns the stale token AND fires a background refresh (AUTH-37)', async () => {
-    const cache = new BearerTokenCache();
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
     const initial = providerReturning(createBearerToken('t1', 1000));
     // primes: expiresAt=1000, nowMs=0, margin=500 -- not yet expiring
-    await cache.stamp(fetchWith(initial.provider, 500, 0));
+    await cache.stamp(fetchWith(initial.provider, 500));
 
     const refreshed = providerReturning(createBearerToken('t2', 5000));
     // nowMs=900: expiring (900+500 > 1000) but not expired (900 > 1000 is false)
-    const result = await cache.stamp(fetchWith(refreshed.provider, 500, 900));
+    time.set(900);
+    const result = await cache.stamp(fetchWith(refreshed.provider, 500));
     expect(result.token).toBe('t1'); // stale value returned immediately
     await drainMacrotask();
     const after = await cache.stamp(
-      fetchWith(unexpectedProvider('the refresh already cached t2'), 500, 900),
+      fetchWith(unexpectedProvider('the refresh already cached t2'), 500),
     );
     expect(after.token).toBe('t2');
   });
@@ -127,30 +147,29 @@ describe('BearerTokenCache: the fresh and expiring zones (AUTH-34/AUTH-37)', () 
 
 describe('BearerTokenCache: the expired/missing zone (AUTH-37)', () => {
   test('expired/missing: awaits a fresh fetch', async () => {
-    const cache = new BearerTokenCache();
-    // The FETCHED token must itself be valid at the injected `nowMs` -- a provider handing back an
+    const time = fakeClock(5000);
+    const cache = new BearerTokenCache(time.clock);
+    // The FETCHED token must itself be valid at the injected clock -- a provider handing back an
     // already-expired token is AUTH-35's rejection case, covered separately below.
     const {provider, callCount} = providerReturning(
       createBearerToken('t1', 10_000),
     );
-    const result = await cache.stamp(fetchWith(provider, 0, 5000)); // nothing cached
+    const result = await cache.stamp(fetchWith(provider, 0)); // nothing cached
     expect(result.token).toBe('t1');
     expect(callCount()).toBe(1);
   });
 
   test('an EXPIRED cached token awaits a fresh fetch rather than being stamped (AUTH-37)', async () => {
-    const cache = new BearerTokenCache();
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
     await cache.stamp(
-      fetchWith(
-        providerReturning(createBearerToken('t1', 1000)).provider,
-        0,
-        0,
-      ),
+      fetchWith(providerReturning(createBearerToken('t1', 1000)).provider, 0),
     );
     const {provider, callCount} = providerReturning(
       createBearerToken('t2', 9000),
     );
-    const result = await cache.stamp(fetchWith(provider, 0, 5000)); // t1 expired at 1000
+    time.set(5000); // t1 expired at 1000
+    const result = await cache.stamp(fetchWith(provider, 0));
     expect(result.token).toBe('t2');
     expect(callCount()).toBe(1);
   });
@@ -158,19 +177,17 @@ describe('BearerTokenCache: the expired/missing zone (AUTH-37)', () => {
 
 describe('BearerTokenCache: a failed background refresh is non-fatal (AUTH-37)', () => {
   test('a FAILING background refresh is non-fatal and never becomes an unhandled rejection (AUTH-37)', async () => {
-    const cache = new BearerTokenCache();
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
     await cache.stamp(
-      fetchWith(
-        providerReturning(createBearerToken('t1', 1000)).provider,
-        500,
-        0,
-      ),
+      fetchWith(providerReturning(createBearerToken('t1', 1000)).provider, 500),
     );
 
     const failing: TokenProvider = () =>
       Promise.reject(new Error('refresh backend down'));
     // Expiring-but-valid: stamps t1, refresh fails in the background.
-    const result = await cache.stamp(fetchWith(failing, 500, 900));
+    time.set(900);
+    const result = await cache.stamp(fetchWith(failing, 500));
     // The still-valid token was already stamped -- the failure changes nothing.
     expect(result.token).toBe('t1');
 
@@ -182,7 +199,6 @@ describe('BearerTokenCache: a failed background refresh is non-fatal (AUTH-37)',
       fetchWith(
         unexpectedProvider('t1 is still cached and still valid at this nowMs'),
         0,
-        900,
       ),
     );
     expect(after.token).toBe('t1');
@@ -199,17 +215,18 @@ describe('BearerTokenCache: a failed background refresh is non-fatal (AUTH-37)',
     );
 
     try {
-      const cache = new BearerTokenCache();
+      const time = fakeClock(0);
+      const cache = new BearerTokenCache(time.clock);
       await cache.stamp(
         fetchWith(
           providerReturning(createBearerToken('t1', 1000)).provider,
           500,
-          0,
         ),
       );
       const failing: TokenProvider = () =>
         Promise.reject(new Error('refresh backend down'));
-      await cache.stamp(fetchWith(failing, 500, 900));
+      time.set(900);
+      await cache.stamp(fetchWith(failing, 500));
       await drainMacrotask();
 
       const refreshFailures = events.filter(
@@ -236,10 +253,10 @@ describe('BearerTokenCache: single-flight and cancellation (AUTH-11/AUTH-34)', (
         resolveProvider = resolve;
       });
     };
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
 
-    const first = cache.stamp(fetchWith(provider, 0, 0));
-    const second = cache.stamp(fetchWith(provider, 0, 0));
+    const first = cache.stamp(fetchWith(provider, 0));
+    const second = cache.stamp(fetchWith(provider, 0));
     expect(invocations).toBe(1); // the second caller coalesced onto the first's in-flight fetch
 
     resolveProvider?.(createBearerToken('t1', 10_000));
@@ -264,16 +281,15 @@ describe('BearerTokenCache: cancellation is per-caller, not per-fetch (AUTH-34)'
         resolveProvider = resolve;
       });
     };
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const controller = new AbortController();
 
     const aborting = cache.stamp({
       provider,
       marginMs: 0,
-      nowMs: 0,
       signal: controller.signal,
     });
-    const patient = cache.stamp(fetchWith(provider, 0, 0)); // no signal at all
+    const patient = cache.stamp(fetchWith(provider, 0)); // no signal at all
     expect(invocations).toBe(1);
 
     const givenUp = new Error('caller A gave up');
@@ -291,7 +307,7 @@ describe('BearerTokenCache: cancellation is per-caller, not per-fetch (AUTH-34)'
   });
 
   test('a caller whose signal is already aborted rejects without starting a fetch', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const controller = new AbortController();
     controller.abort(new Error('already gone'));
 
@@ -299,7 +315,6 @@ describe('BearerTokenCache: cancellation is per-caller, not per-fetch (AUTH-34)'
       cache.stamp({
         provider: unexpectedProvider('the caller had already aborted'),
         marginMs: 0,
-        nowMs: 0,
         signal: controller.signal,
       }),
     );
@@ -319,7 +334,7 @@ describe('BearerTokenCache: a signal outliving many fetches (AUTH-34)', () => {
     // `tests/node-conformance/auth.test.mjs`, where `node:events`' `getEventListeners` is available;
     // this is the behavioural half, on Bun: after many settled fetches the signal must still drive
     // exactly the one waiter outstanding when it fires, not a backlog of stale ones.
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const controller = new AbortController();
     let rejections = 0;
     for (let round = 0; round < 8; round += 1) {
@@ -329,7 +344,6 @@ describe('BearerTokenCache: a signal outliving many fetches (AUTH-34)', () => {
       await cache.stamp({
         provider,
         marginMs: 0,
-        nowMs: 0,
         signal: controller.signal,
       });
       cache.evict(`Bearer t${String(round)}`); // force the next round back into the fetch path
@@ -342,7 +356,6 @@ describe('BearerTokenCache: a signal outliving many fetches (AUTH-34)', () => {
           release = resolve;
         }),
       marginMs: 0,
-      nowMs: 0,
       signal: controller.signal,
     });
     controller.abort(new Error('the sweep was cancelled'));
@@ -361,24 +374,26 @@ describe('BearerTokenCache: a provider that fails SYNCHRONOUSLY (AUTH-37/AUTH-38
   };
 
   test('a failed BACKGROUND refresh stays non-fatal: the valid token is still stamped (AUTH-37)', async () => {
-    const cache = new BearerTokenCache();
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
     const {provider} = providerReturning(createBearerToken('t1', 1000));
-    await cache.stamp(fetchWith(provider, 0, 0)); // primes the cache
+    await cache.stamp(fetchWith(provider, 0)); // primes the cache
 
     // nowMs=900, margin=200 -> expiring-but-valid. AUTH-37: stamp the stale token, refresh in the
     // background, and the background failure MUST NOT fail this request. A bare `provider()` call
     // threw straight out of `stamp` here, past the `void ... .catch(...)` that had not been attached
     // yet, rejecting a request that had a perfectly good token to send.
-    const stamped = await cache.stamp(fetchWith(syncThrowing, 200, 900));
+    time.set(900);
+    const stamped = await cache.stamp(fetchWith(syncThrowing, 200));
 
     expect(stamped.token).toBe('t1');
   });
 
   test('refreshPostEviction rejects rather than throwing synchronously (AUTH-38)', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
 
     const rejected = await rejectionOf(
-      cache.refreshPostEviction(fetchWith(syncThrowing, 0, 0)),
+      cache.refreshPostEviction(fetchWith(syncThrowing, 0)),
     );
 
     expect(rejected as Error).toHaveProperty(
@@ -388,11 +403,9 @@ describe('BearerTokenCache: a provider that fails SYNCHRONOUSLY (AUTH-37/AUTH-38
   });
 
   test('stamp rejects rather than throwing synchronously on the expired/missing path', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
 
-    const rejected = await rejectionOf(
-      cache.stamp(fetchWith(syncThrowing, 0, 0)),
-    );
+    const rejected = await rejectionOf(cache.stamp(fetchWith(syncThrowing, 0)));
 
     expect(rejected as Error).toHaveProperty(
       'message',
@@ -403,42 +416,42 @@ describe('BearerTokenCache: a provider that fails SYNCHRONOUSLY (AUTH-37/AUTH-38
 
 describe('BearerTokenCache: provider failure handling (AUTH-11/AUTH-35)', () => {
   test('a null provider result throws AuthResolutionError (AUTH-35)', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     // A plain-JS caller can hand back null regardless of TokenProvider's non-nullable return type;
     // AUTH-35 requires a RUNTIME guard, so the cast is the point of the test, not a workaround.
     const nullish = (() => Promise.resolve(null)) as unknown as TokenProvider;
     expect(
-      await rejectionOf(cache.stamp(fetchWith(nullish, 0, 0))),
+      await rejectionOf(cache.stamp(fetchWith(nullish, 0))),
     ).toBeInstanceOf(AuthResolutionError);
   });
 
   test('an already-expired provider result throws and is never cached (AUTH-35)', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(1000).clock);
     const alreadyExpired: TokenProvider = () =>
       Promise.resolve(createBearerToken('t1', -1)); // expiresAt in the past
     expect(
-      await rejectionOf(cache.stamp(fetchWith(alreadyExpired, 0, 1000))),
+      await rejectionOf(cache.stamp(fetchWith(alreadyExpired, 0))),
     ).toBeInstanceOf(AuthResolutionError);
 
     const {provider: recovers, callCount} = providerReturning(
       createBearerToken('t2', 10_000),
     );
-    const result = await cache.stamp(fetchWith(recovers, 0, 1000));
+    const result = await cache.stamp(fetchWith(recovers, 0));
     expect(result.token).toBe('t2');
     // The earlier rejection left nothing cached to short-circuit this call.
     expect(callCount()).toBe(1);
   });
 
   test('a rejecting provider propagates and is never cached (AUTH-11)', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const boom = new Error('network down');
     const failing: TokenProvider = () => Promise.reject(boom);
-    expect(await rejectionOf(cache.stamp(fetchWith(failing, 0, 0)))).toBe(boom);
+    expect(await rejectionOf(cache.stamp(fetchWith(failing, 0)))).toBe(boom);
 
     const {provider: recovers} = providerReturning(
       createBearerToken('t1', 10_000),
     );
-    const result = await cache.stamp(fetchWith(recovers, 0, 0));
+    const result = await cache.stamp(fetchWith(recovers, 0));
     expect(result.token).toBe('t1'); // no stale rejection cached -- this call fetches cleanly
   });
 });
@@ -448,7 +461,7 @@ describe('BearerTokenCache: refreshPostEviction supersedes a pre-401 fetch (AUTH
     // The exact hazard: a background refresh started BEFORE the 401 came back. AUTH-11 permits a
     // provider that caches internally, so that older fetch can resolve to the very token the server
     // rejected. A `stamp()` here would coalesce onto it and re-send the rejected token.
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const resolvers: ((token: ReturnType<typeof createBearerToken>) => void)[] =
       [];
     let invocations = 0;
@@ -459,10 +472,10 @@ describe('BearerTokenCache: refreshPostEviction supersedes a pre-401 fetch (AUTH
       });
     };
 
-    const stale = cache.stamp(fetchWith(provider, 0, 0)); // starts fetch #1 and parks it in flight
+    const stale = cache.stamp(fetchWith(provider, 0)); // starts fetch #1 and parks it in flight
     expect(invocations).toBe(1);
 
-    const fresh = cache.refreshPostEviction(fetchWith(provider, 0, 0));
+    const fresh = cache.refreshPostEviction(fetchWith(provider, 0));
     expect(invocations).toBe(2); // a SECOND provider call, not a handle on the first
 
     resolvers[0]?.(createBearerToken('rejected-token', 10_000));
@@ -474,7 +487,7 @@ describe('BearerTokenCache: refreshPostEviction supersedes a pre-401 fetch (AUTH
   test('a superseded fetch resolving LAST still cannot re-cache the rejected token', async () => {
     // Same hazard, opposite resolution order -- the one a generation-less cache gets wrong: the
     // pre-401 fetch settles after the fresh one and would otherwise overwrite it.
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const resolvers: ((token: ReturnType<typeof createBearerToken>) => void)[] =
       [];
     const provider: TokenProvider = () =>
@@ -482,8 +495,8 @@ describe('BearerTokenCache: refreshPostEviction supersedes a pre-401 fetch (AUTH
         resolvers.push(resolve);
       });
 
-    const stale = cache.stamp(fetchWith(provider, 0, 0));
-    const fresh = cache.refreshPostEviction(fetchWith(provider, 0, 0));
+    const stale = cache.stamp(fetchWith(provider, 0));
+    const fresh = cache.refreshPostEviction(fetchWith(provider, 0));
 
     resolvers[1]?.(createBearerToken('genuinely-fresh', 10_000));
     await fresh;
@@ -492,11 +505,7 @@ describe('BearerTokenCache: refreshPostEviction supersedes a pre-401 fetch (AUTH
     await drainMacrotask();
 
     const served = await cache.stamp(
-      fetchWith(
-        unexpectedProvider('the fresh token is cached and valid'),
-        0,
-        0,
-      ),
+      fetchWith(unexpectedProvider('the fresh token is cached and valid'), 0),
     );
     expect(served.token).toBe('genuinely-fresh');
   });
@@ -508,7 +517,8 @@ describe('BearerTokenCache: refreshPostEviction caches and re-drives (AUTH-36/AU
     // actual 401 sequence -- evict, then refreshPostEviction -- with the pre-401 background fetch resolving
     // to exactly the token the server rejected, which AUTH-11 expressly permits a
     // internally-caching provider to do.
-    const cache = new BearerTokenCache();
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
     let releasePreFetch: (() => void) | undefined;
     const slow: TokenProvider = () =>
       new Promise(resolve => {
@@ -521,10 +531,10 @@ describe('BearerTokenCache: refreshPostEviction caches and re-drives (AUTH-36/AU
       fetchWith(
         providerReturning(createBearerToken('rejected-token', 1000)).provider,
         0,
-        0,
       ),
     );
-    await cache.stamp(fetchWith(slow, 200, 900)); // parks a pre-401 background fetch in flight
+    time.set(900);
+    await cache.stamp(fetchWith(slow, 200)); // parks a pre-401 background fetch in flight
 
     expect(cache.evict('Bearer rejected-token')).toBeUndefined();
     const fresh = await cache.refreshPostEviction(
@@ -532,7 +542,6 @@ describe('BearerTokenCache: refreshPostEviction caches and re-drives (AUTH-36/AU
         providerReturning(createBearerToken('genuinely-fresh', 100_000))
           .provider,
         0,
-        900,
       ),
     );
     expect(fresh.token).toBe('genuinely-fresh');
@@ -540,26 +549,25 @@ describe('BearerTokenCache: refreshPostEviction caches and re-drives (AUTH-36/AU
     releasePreFetch?.();
     await drainMacrotask();
 
+    time.set(1000);
     const served = await cache.stamp(
       fetchWith(
         unexpectedProvider('the post-eviction token is cached and valid'),
         0,
-        1000,
       ),
     );
     expect(served.token).toBe('genuinely-fresh');
   });
 
   test('caches its result like any other fetch', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const {provider, callCount} = providerReturning(
       createBearerToken('t1', 10_000),
     );
-    await cache.refreshPostEviction(fetchWith(provider, 0, 0));
+    await cache.refreshPostEviction(fetchWith(provider, 0));
     const again = await cache.stamp(
       fetchWith(
         unexpectedProvider('refreshPostEviction() populated the cache'),
-        0,
         0,
       ),
     );
@@ -573,7 +581,7 @@ describe('BearerTokenCache: a 401 burst coalesces (AUTH-34/AUTH-37)', () => {
     // A server-side revocation 401s every in-flight request at once. Superseding the pre-401 fetch is
     // required (AUTH-37), but starting one provider call per 401 is the thundering herd AUTH-34's
     // "at most one provider fetch" clause forbids.
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     let calls = 0;
     let release: ((token: BearerToken) => void) | undefined;
     const provider = (): Promise<BearerToken> => {
@@ -584,10 +592,10 @@ describe('BearerTokenCache: a 401 burst coalesces (AUTH-34/AUTH-37)', () => {
     };
 
     const burst = [
-      cache.refreshPostEviction(fetchWith(provider, 0, 0)),
-      cache.refreshPostEviction(fetchWith(provider, 0, 0)),
-      cache.refreshPostEviction(fetchWith(provider, 0, 0)),
-      cache.refreshPostEviction(fetchWith(provider, 0, 0)),
+      cache.refreshPostEviction(fetchWith(provider, 0)),
+      cache.refreshPostEviction(fetchWith(provider, 0)),
+      cache.refreshPostEviction(fetchWith(provider, 0)),
+      cache.refreshPostEviction(fetchWith(provider, 0)),
     ];
     release?.(createBearerToken('fresh', 10_000));
     const tokens = await Promise.all(burst);
@@ -602,13 +610,13 @@ describe('BearerTokenCache: a 401 burst coalesces (AUTH-34/AUTH-37)', () => {
   });
 
   test('a LATER 401 still supersedes: it does not join the settled burst fetch', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     const first = providerReturning(createBearerToken('t1', 10_000));
-    await cache.refreshPostEviction(fetchWith(first.provider, 0, 0));
+    await cache.refreshPostEviction(fetchWith(first.provider, 0));
     const second = providerReturning(createBearerToken('t2', 10_000));
 
     const result = await cache.refreshPostEviction(
-      fetchWith(second.provider, 0, 0),
+      fetchWith(second.provider, 0),
     );
 
     expect(result.token).toBe('t2');
@@ -619,17 +627,17 @@ describe('BearerTokenCache: a 401 burst coalesces (AUTH-34/AUTH-37)', () => {
     // The guard is `inFlightEvictionGeneration`, not the generation counter alone: an ordinary
     // single-flight fetch must still be superseded, or a pre-401 fetch could hand back the very token
     // the server just rejected (AUTH-37).
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     let release: ((token: BearerToken) => void) | undefined;
     const stale = (): Promise<BearerToken> =>
       new Promise<BearerToken>(resolve => {
         release = resolve;
       });
-    const pending = cache.stamp(fetchWith(stale, 0, 0));
+    const pending = cache.stamp(fetchWith(stale, 0));
 
     const fresh = providerReturning(createBearerToken('fresh', 10_000));
     const result = await cache.refreshPostEviction(
-      fetchWith(fresh.provider, 0, 0),
+      fetchWith(fresh.provider, 0),
     );
 
     expect(result.token).toBe('fresh');
@@ -641,13 +649,9 @@ describe('BearerTokenCache: a 401 burst coalesces (AUTH-34/AUTH-37)', () => {
 
 describe('BearerTokenCache: evict (AUTH-36)', () => {
   test('evicts only when the header value matches the exact cached token', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     await cache.stamp(
-      fetchWith(
-        providerReturning(createBearerToken('t1', 10_000)).provider,
-        0,
-        0,
-      ),
+      fetchWith(providerReturning(createBearerToken('t1', 10_000)).provider, 0),
     );
     // The survivor is RETURNED, which is what makes AUTH-36's "preserving a token another request
     // already refreshed" observable rather than a no-op the next fetch overwrites.
@@ -656,31 +660,382 @@ describe('BearerTokenCache: evict (AUTH-36)', () => {
       fetchWith(
         unexpectedProvider('a non-matching evict() must not clear the cache'),
         0,
-        0,
       ),
     );
     expect(result.token).toBe('t1');
   });
 
   test('a matching evict() forces the next call to refetch', async () => {
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache(fakeClock(0).clock);
     await cache.stamp(
-      fetchWith(
-        providerReturning(createBearerToken('t1', 10_000)).provider,
-        0,
-        0,
-      ),
+      fetchWith(providerReturning(createBearerToken('t1', 10_000)).provider, 0),
     );
     expect(cache.evict('Bearer t1')).toBeUndefined();
     const {provider, callCount} = providerReturning(
       createBearerToken('t2', 10_000),
     );
-    const result = await cache.stamp(fetchWith(provider, 0, 0));
+    const result = await cache.stamp(fetchWith(provider, 0));
     expect(result.token).toBe('t2');
     expect(callCount()).toBe(1);
   });
 
   test('is a no-op returning undefined when nothing is cached', () => {
     expect(new BearerTokenCache().evict('Bearer anything')).toBeUndefined();
+  });
+});
+
+describe('BearerTokenCache: failed refresh cooldown (AUTH-37)', () => {
+  test('100 expiring-zone calls within 3 s of a failed refresh invoke the provider once', async () => {
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 60_000)).provider,
+        30_000,
+      ),
+    );
+
+    let failures = 0;
+    const failing: TokenProvider = () => {
+      failures += 1;
+      return Promise.reject(new Error('idp down'));
+    };
+
+    for (let i = 0; i < 100; i += 1) {
+      time.set(35_000 + i * 20); // spans 35_000..36_980 (< 3 s after first failure at 35_000)
+      const stamped = await cache.stamp(fetchWith(failing, 30_000));
+      expect(stamped.token).toBe('t1');
+      await drainMacrotask();
+    }
+
+    expect(failures).toBe(1);
+  });
+
+  test('brackets the exact 3 s cooldown boundary and retries once 3 s has elapsed', async () => {
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 60_000)).provider,
+        30_000,
+      ),
+    );
+
+    let calls = 0;
+    const failing: TokenProvider = () => {
+      calls += 1;
+      return Promise.reject(new Error('idp down'));
+    };
+    time.set(35_000);
+    await cache.stamp(fetchWith(failing, 30_000));
+    await drainMacrotask();
+    expect(calls).toBe(1);
+
+    time.set(37_999); // 2,999 ms after failure: still in cooldown
+    await cache.stamp(
+      fetchWith(unexpectedProvider('still in cooldown'), 30_000),
+    );
+    await drainMacrotask();
+
+    time.set(38_000); // exactly 3,000 ms after failure: cooldown elapsed
+    const recovered = providerReturning(createBearerToken('t2', 120_000));
+    const stale = await cache.stamp(fetchWith(recovered.provider, 30_000));
+    expect(stale.token).toBe('t1');
+    await drainMacrotask();
+    expect(recovered.callCount()).toBe(1);
+
+    const fresh = await cache.stamp(
+      fetchWith(unexpectedProvider('t2 is cached and fresh'), 30_000),
+    );
+    expect(fresh.token).toBe('t2');
+  });
+});
+
+describe('BearerTokenCache: cooldown timing and edge cases (AUTH-37)', () => {
+  test('measures cooldown from when a slow failing refresh settles, not when it started', async () => {
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 60_000)).provider,
+        30_000,
+      ),
+    );
+
+    let rejectSlow: ((error: Error) => void) | undefined;
+    let slowCalls = 0;
+    const slowFailing: TokenProvider = () => {
+      slowCalls += 1;
+      return new Promise<BearerToken>((_resolve, reject) => {
+        rejectSlow = reject;
+      });
+    };
+
+    time.set(35_000);
+    await cache.stamp(fetchWith(slowFailing, 30_000)); // starts slow refresh
+    time.set(37_000);
+    await cache.stamp(fetchWith(slowFailing, 30_000)); // coalesced while in flight
+    expect(slowCalls).toBe(1);
+
+    time.set(40_000);
+    rejectSlow?.(new Error('timed out after 5 s'));
+    await drainMacrotask();
+
+    time.set(42_999); // 2,999 ms after settlement at 40_000
+    await cache.stamp(
+      fetchWith(unexpectedProvider('cooldown anchored at 40_000'), 30_000),
+    );
+    await drainMacrotask();
+
+    time.set(43_000); // 3,000 ms after settlement
+    const recovered = providerReturning(createBearerToken('t2', 120_000));
+    await cache.stamp(fetchWith(recovered.provider, 30_000));
+    await drainMacrotask();
+    expect(recovered.callCount()).toBe(1);
+  });
+
+  test('a backward wall-clock jump does not wedge the cache in cooldown', async () => {
+    const time = fakeClock(100_000);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 160_000)).provider,
+        30_000,
+      ),
+    );
+
+    time.set(140_000);
+    await cache.stamp(
+      fetchWith(() => Promise.reject(new Error('idp down')), 30_000),
+    );
+    await drainMacrotask();
+
+    // Wall clock jumps backwards by 5 s (still inside the 30 s margin of expiresAt=160_000).
+    time.set(135_000);
+    const recovered = providerReturning(createBearerToken('t2', 200_000));
+    await cache.stamp(fetchWith(recovered.provider, 30_000));
+    await drainMacrotask();
+    expect(recovered.callCount()).toBe(1);
+  });
+});
+
+describe('BearerTokenCache: superseded refresh cooldown isolation (AUTH-37)', () => {
+  test('a superseded pre-401 failing refresh does not impose cooldown on the newer generation', async () => {
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 60_000)).provider,
+        30_000,
+      ),
+    );
+
+    let rejectOld: ((error: Error) => void) | undefined;
+    const oldRefresh: TokenProvider = () =>
+      new Promise<BearerToken>((_resolve, reject) => {
+        rejectOld = reject;
+      });
+    time.set(35_000);
+    await cache.stamp(fetchWith(oldRefresh, 30_000));
+
+    // 401 supersedes oldRefresh and installs short-lived t2 (already inside margin).
+    cache.evict('Bearer t1');
+    await cache.refreshPostEviction(
+      fetchWith(
+        providerReturning(createBearerToken('t2', 50_000)).provider,
+        30_000,
+      ),
+    );
+
+    // Old superseded refresh fails later -- must not poison cooldown for t2's generation.
+    rejectOld?.(new Error('stale failure'));
+    await drainMacrotask();
+
+    const next = providerReturning(createBearerToken('t3', 120_000));
+    await cache.stamp(fetchWith(next.provider, 30_000));
+    await drainMacrotask();
+    expect(next.callCount()).toBe(1);
+  });
+});
+
+describe('BearerTokenCache: cooldown bypass paths (AUTH-36/AUTH-37)', () => {
+  test('cooldown never blocks expired-token fetches or refreshPostEviction()', async () => {
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 60_000)).provider,
+        30_000,
+      ),
+    );
+
+    time.set(59_000);
+    await cache.stamp(
+      fetchWith(() => Promise.reject(new Error('idp down')), 30_000),
+    );
+    await drainMacrotask();
+
+    // Token expires 1,001 ms later (< 3 s cooldown): must fetch immediately.
+    time.set(60_001);
+    const afterExpiry = providerReturning(createBearerToken('t2', 90_000));
+    expect(
+      (await cache.stamp(fetchWith(afterExpiry.provider, 30_000))).token,
+    ).toBe('t2');
+    expect(afterExpiry.callCount()).toBe(1);
+
+    // Trigger cooldown again on t2, then invoke refreshPostEviction() 500 ms later.
+    time.set(70_000);
+    await cache.stamp(
+      fetchWith(() => Promise.reject(new Error('idp down 2')), 30_000),
+    );
+    await drainMacrotask();
+
+    time.set(70_500);
+    const postEviction = providerReturning(createBearerToken('t3', 150_000));
+    expect(
+      (
+        await cache.refreshPostEviction(
+          fetchWith(postEviction.provider, 30_000),
+        )
+      ).token,
+    ).toBe('t3');
+    expect(postEviction.callCount()).toBe(1);
+  });
+});
+
+describe('BearerTokenCache: arrival-time expiry validation (AUTH-35)', () => {
+  test('stamp() re-reads the clock on arrival and rejects a token that expired in flight', async () => {
+    const time = fakeClock(1_000);
+    const cache = new BearerTokenCache(time.clock);
+    const slow: TokenProvider = () => {
+      time.advance(5_000); // now=6_000 on arrival
+      return Promise.resolve(createBearerToken('expired-in-flight', 4_000));
+    };
+
+    expect(
+      await rejectionOf(cache.stamp(fetchWith(slow, 30_000))),
+    ).toBeInstanceOf(AuthResolutionError);
+
+    // Nothing was cached; a subsequent valid fetch succeeds.
+    const recovers = providerReturning(createBearerToken('fresh', 20_000));
+    expect(
+      (await cache.stamp(fetchWith(recovers.provider, 30_000))).token,
+    ).toBe('fresh');
+    expect(recovers.callCount()).toBe(1);
+  });
+
+  test('stamp() brackets arrival-time expiry at the exact AUTH-10 boundary', async () => {
+    const time = fakeClock(1_000);
+    const cache = new BearerTokenCache(time.clock);
+    const justExpired: TokenProvider = () => {
+      time.set(6_000);
+      return Promise.resolve(createBearerToken('one-ms-late', 5_999));
+    };
+    expect(
+      await rejectionOf(cache.stamp(fetchWith(justExpired, 0))),
+    ).toBeInstanceOf(AuthResolutionError);
+
+    // AUTH-10: exact hit on expiresAt is NOT yet expired.
+    time.set(1_000);
+    const exactHit: TokenProvider = () => {
+      time.set(6_000);
+      return Promise.resolve(createBearerToken('exact-hit', 6_000));
+    };
+    expect((await cache.stamp(fetchWith(exactHit, 0))).token).toBe('exact-hit');
+  });
+
+  test('refreshPostEviction() re-reads the clock on arrival and rejects an expired-in-flight token', async () => {
+    const time = fakeClock(1_000);
+    const cache = new BearerTokenCache(time.clock);
+    const slow: TokenProvider = () => {
+      time.advance(5_000); // now=6_000 on arrival
+      return Promise.resolve(createBearerToken('expired-post-eviction', 4_000));
+    };
+
+    expect(
+      await rejectionOf(cache.refreshPostEviction(fetchWith(slow, 30_000))),
+    ).toBeInstanceOf(AuthResolutionError);
+
+    const recovers = providerReturning(createBearerToken('fresh', 20_000));
+    expect(
+      (await cache.stamp(fetchWith(recovers.provider, 30_000))).token,
+    ).toBe('fresh');
+  });
+});
+
+describe('BearerTokenCache: expired-in-flight background refresh (AUTH-35/AUTH-37)', () => {
+  test('a background refresh returning an expired-on-arrival token preserves the cached token and triggers cooldown', async () => {
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 60_000)).provider,
+        30_000,
+      ),
+    );
+
+    let calls = 0;
+    const slowExpired: TokenProvider = () => {
+      calls += 1;
+      time.set(40_000); // arrives at 40_000 with expiresAt=38_000
+      return Promise.resolve(createBearerToken('already-expired', 38_000));
+    };
+
+    time.set(35_000);
+    expect((await cache.stamp(fetchWith(slowExpired, 30_000))).token).toBe(
+      't1',
+    );
+    await drainMacrotask();
+    expect(calls).toBe(1);
+
+    // Still-valid t1 was preserved, and cooldown runs 3 s from arrival at 40_000.
+    time.set(42_999);
+    const duringCooldown = await cache.stamp(
+      fetchWith(
+        unexpectedProvider('in cooldown after AUTH-35 failure'),
+        30_000,
+      ),
+    );
+    expect(duringCooldown.token).toBe('t1');
+
+    time.set(43_000);
+    const recovered = providerReturning(createBearerToken('t2', 120_000));
+    await cache.stamp(fetchWith(recovered.provider, 30_000));
+    await drainMacrotask();
+    expect(recovered.callCount()).toBe(1);
+  });
+});
+
+describe('BearerTokenCache: cooldown clears on success and eviction (AUTH-37)', () => {
+  test('a successful refresh clears cooldown and a cold fetch after evict() is never blocked', async () => {
+    const time = fakeClock(0);
+    const cache = new BearerTokenCache(time.clock);
+    await cache.stamp(
+      fetchWith(
+        providerReturning(createBearerToken('t1', 60_000)).provider,
+        30_000,
+      ),
+    );
+
+    time.set(35_000);
+    await cache.stamp(
+      fetchWith(() => Promise.reject(new Error('idp down')), 30_000),
+    );
+    await drainMacrotask();
+
+    // Evicting while in cooldown opens the missing zone: next stamp() fetches immediately.
+    expect(cache.evict('Bearer t1')).toBeUndefined();
+    time.set(35_100);
+    const shortLived = providerReturning(createBearerToken('t2', 50_000));
+    expect(
+      (await cache.stamp(fetchWith(shortLived.provider, 30_000))).token,
+    ).toBe('t2');
+    expect(shortLived.callCount()).toBe(1);
+
+    // Because the successful fetch cleared cooldown, t2 (inside margin) refreshes right away.
+    const next = providerReturning(createBearerToken('t3', 120_000));
+    await cache.stamp(fetchWith(next.provider, 30_000));
+    await drainMacrotask();
+    expect(next.callCount()).toBe(1);
   });
 });
