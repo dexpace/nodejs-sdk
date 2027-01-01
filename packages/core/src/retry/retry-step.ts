@@ -5,7 +5,11 @@ import {invariant} from '../invariant.js';
 import type {Next, StepContext, StepDescriptor} from '../pipeline/step.js';
 import {failure, fold, success} from '../recovery/outcome.js';
 import {runWithRetry, type RetryConfig, type RetryDispatch} from './engine.js';
-import {retrySettings, type RetrySettings} from './settings.js';
+import {
+  resolveConfiguredMaxAttempts,
+  retrySettings,
+  type RetrySettings,
+} from './settings.js';
 
 /** Stable identity for pillar-slot occupancy and anchor matching (PIPE-6/PIPE-18). */
 export const RETRY_STEP_TYPE: unique symbol = Symbol('dexpace.retry');
@@ -21,6 +25,13 @@ export const RETRY_STEP_TYPE: unique symbol = Symbol('dexpace.retry');
 export interface RetryStepOptions {
   /**
    * Policy overrides. Any omitted field takes its spec default (RETRY-12).
+   *
+   * When `maxAttempts` is omitted (and no per-call `RequestOptions.maxRetries` overrides it),
+   * `CFG_KEY_MAX_RETRY_ATTEMPTS` (`DEXPACE_MAX_RETRY_ATTEMPTS`) is resolved tolerantly from
+   * `getGlobalConfiguration()` (CFG-13/CFG-14), falling back to `3` when absent or not an integer
+   * `>= 1`. As with `loggingStep()`, the global slot starts empty so
+   * `setGlobalConfiguration(defaultConfiguration())` is the wiring that makes environment variables
+   * reachable.
    *
    * @defaultValue the spec defaults `retrySettings()` supplies
    */
@@ -70,6 +81,11 @@ function attemptVia(fork: () => Next): RetryDispatch {
  * RETRY-41/HTTP-35: the per-call `RequestOptions.maxRetries` override wins over the configured budget
  * when present. The option counts retries; `maxAttempts` counts total sends, hence the `+ 1`.
  *
+ * When neither a per-call override nor an explicit `settings.maxAttempts` was supplied,
+ * `CFG_KEY_MAX_RETRY_ATTEMPTS` is resolved from `getGlobalConfiguration()` at call time (matching
+ * `loggingStep`'s resolution of `CFG_KEY_LOG_LEVEL`), returning `base` unchanged when the value
+ * matches to avoid per-call allocation on the steady-state path.
+ *
  * The value IS revalidated here, and the two guards now agree. `RequestOptionsBuilder.maxRetries`
  * rejects a negative, fractional or non-finite value at the call site that supplied it
  * (`../http/request-options.ts:212-219`, pinned by `request-options.test.ts`'s
@@ -88,22 +104,33 @@ function attemptVia(fork: () => Next): RetryDispatch {
 function effectiveSettings(
   base: RetrySettings,
   perCallMaxRetries: number | undefined,
+  hasExplicitMaxAttempts: boolean,
 ): RetrySettings {
-  if (perCallMaxRetries === undefined) return base;
-  invariant(
-    Number.isInteger(perCallMaxRetries) && perCallMaxRetries >= 0,
-    `RequestOptions.maxRetries must be a non-negative integer, got ${String(perCallMaxRetries)}`,
-  );
-  return Object.freeze({...base, maxAttempts: perCallMaxRetries + 1});
+  if (perCallMaxRetries !== undefined) {
+    invariant(
+      Number.isInteger(perCallMaxRetries) && perCallMaxRetries >= 0,
+      `RequestOptions.maxRetries must be a non-negative integer, got ${String(perCallMaxRetries)}`,
+    );
+    return Object.freeze({...base, maxAttempts: perCallMaxRetries + 1});
+  }
+  if (hasExplicitMaxAttempts) return base;
+  const configured = resolveConfiguredMaxAttempts();
+  if (configured === base.maxAttempts) return base;
+  return Object.freeze({...base, maxAttempts: configured});
 }
 
 function configFrom(
   base: RetryConfig,
   ctx: Pick<StepContext, 'signal' | 'options'>,
+  hasExplicitMaxAttempts: boolean,
 ): RetryConfig {
   return {
     ...base,
-    settings: effectiveSettings(base.settings, ctx.options?.maxRetries),
+    settings: effectiveSettings(
+      base.settings,
+      ctx.options?.maxRetries,
+      hasExplicitMaxAttempts,
+    ),
     signal: ctx.signal,
   };
 }
@@ -135,9 +162,11 @@ function configFrom(
 export function retryStep(options: RetryStepOptions = {}): StepDescriptor {
   // Built ONCE per installed step, not per request: `retrySettings()` validates every field and
   // takes a defensive copy of the retryable-status set, which is ~110 entries at the default. Only
-  // the per-call `maxRetries` override and the call's signal are genuinely per-request, and
-  // `configFrom` derives just those (RETRY-42: the policy is immutable and stateless after
-  // construction, so one instance is safe to share across concurrent calls).
+  // the per-call `maxRetries` override, an ambient `CFG_KEY_MAX_RETRY_ATTEMPTS` change when
+  // `maxAttempts` was omitted, and the call's signal are resolved per-request in `configFrom`
+  // (RETRY-42: the policy is immutable and stateless after construction, so one instance is safe to
+  // share across concurrent calls).
+  const hasExplicitMaxAttempts = options.settings?.maxAttempts !== undefined;
   const base: RetryConfig = {
     settings: retrySettings(options.settings),
     clock: options.clock ?? defaultClock,
@@ -156,7 +185,7 @@ export function retryStep(options: RetryStepOptions = {}): StepDescriptor {
       const outcome = await runWithRetry(
         request,
         attemptVia(fork),
-        configFrom(base, ctx),
+        configFrom(base, ctx, hasExplicitMaxAttempts),
       );
       return fold(
         outcome,

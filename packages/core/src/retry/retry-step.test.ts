@@ -3,8 +3,18 @@
 // Exercises: PIPE-36 (stage assignment is baked into the descriptor, not subclassable), RETRY-44 (a
 // FRESH continuation per attempt via ctx.fork), RETRY-8 (both axes still gate inside the pipeline),
 // RETRY-32 (the step honors the call's signal, which only exists thanks to Task 1), RETRY-41/HTTP-35
-// (the per-call RequestOptions.maxRetries override, read via ctx.options from Task 1's amendment).
+// (the per-call RequestOptions.maxRetries override, read via ctx.options from Task 1's amendment),
+// CFG-13/CFG-14 (ambient CFG_KEY_MAX_RETRY_ATTEMPTS resolution from global configuration).
 import {describe, expect, test} from 'bun:test';
+import type {Clock} from '../config/clock.js';
+import {
+  CFG_KEY_MAX_RETRY_ATTEMPTS,
+  ConfigurationBuilder,
+  defaultConfiguration,
+  getGlobalConfiguration,
+  setGlobalConfiguration,
+  type Configuration,
+} from '../config/configuration.js';
 import {
   createRequestContext,
   type ExecutionContext,
@@ -19,6 +29,24 @@ import {FakeTransport, countingResponse} from '../testing/fake-transport.js';
 import {RETRY_STEP_TYPE, retryStep} from './retry-step.js';
 
 const GET = Request.newBuilder().url('https://example.com').build();
+const GLOBAL_AT_LOAD = getGlobalConfiguration();
+const ZERO_CLOCK: Clock = {
+  now: () => 0,
+  monotonic: () => 0,
+  sleep: () => Promise.resolve(),
+};
+
+async function withGlobalConfig(
+  config: Configuration,
+  fn: () => Promise<void>,
+): Promise<void> {
+  setGlobalConfiguration(config);
+  try {
+    await fn();
+  } finally {
+    setGlobalConfiguration(GLOBAL_AT_LOAD);
+  }
+}
 
 // Constructed inline rather than imported: 4c keeps `aRequestContext()` file-local to
 // `cursor.test.ts`, and importing across `*.test.ts` files is not acceptable.
@@ -189,5 +217,151 @@ describe('retryStep per-call budget widening (RETRY-41)', () => {
 
     // 2 retries + the initial send.
     expect(transport.sendCount).toBe(3);
+  });
+});
+
+describe('retryStep global configuration (CFG-13, CFG-14)', () => {
+  test('honors CFG_KEY_MAX_RETRY_ATTEMPTS=1 set via setGlobalConfiguration', async () => {
+    await withGlobalConfig(
+      new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, '1').build(),
+      async () => {
+        const the503 = countingResponse(503);
+        const transport = new FakeTransport([
+          the503.response,
+          countingResponse(200).response,
+        ]);
+        const descriptor = retryStep({clock: ZERO_CLOCK});
+
+        const response = await runThrough(descriptor, transport);
+
+        expect(transport.sendCount).toBe(1);
+        expect(response.status.code).toBe(503);
+        expect(the503.cancelCount()).toBe(0);
+      },
+    );
+  });
+
+  test('observes global configuration updated after retryStep() construction', async () => {
+    const descriptor = retryStep({settings: {fixedDelayMs: 0}});
+    await withGlobalConfig(
+      new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, '1').build(),
+      async () => {
+        const first = new FakeTransport([
+          countingResponse(503).response,
+          countingResponse(200).response,
+        ]);
+        await runThrough(descriptor, first);
+        expect(first.sendCount).toBe(1);
+
+        setGlobalConfiguration(
+          new ConfigurationBuilder()
+            .put(CFG_KEY_MAX_RETRY_ATTEMPTS, '2')
+            .build(),
+        );
+        const second = new FakeTransport([
+          countingResponse(503).response,
+          countingResponse(503).response,
+          countingResponse(200).response,
+        ]);
+        await runThrough(descriptor, second);
+        expect(second.sendCount).toBe(2);
+      },
+    );
+  });
+});
+
+describe('retryStep ambient process.env via defaultConfiguration() (CFG-11, CFG-14)', () => {
+  test('honors DEXPACE_MAX_RETRY_ATTEMPTS via defaultConfiguration() and process.env', async () => {
+    const previous = process.env.DEXPACE_MAX_RETRY_ATTEMPTS;
+    process.env.DEXPACE_MAX_RETRY_ATTEMPTS = '1';
+    try {
+      await withGlobalConfig(defaultConfiguration(), async () => {
+        const transport = new FakeTransport([
+          countingResponse(503).response,
+          countingResponse(200).response,
+        ]);
+        const descriptor = retryStep({clock: ZERO_CLOCK});
+
+        const response = await runThrough(descriptor, transport);
+
+        expect(transport.sendCount).toBe(1);
+        expect(response.status.code).toBe(503);
+      });
+    } finally {
+      if (previous === undefined) {
+        delete process.env.DEXPACE_MAX_RETRY_ATTEMPTS;
+      } else {
+        process.env.DEXPACE_MAX_RETRY_ATTEMPTS = previous;
+      }
+    }
+  });
+});
+
+describe('retryStep global configuration precedence and fallback (CFG-5, CFG-14, RETRY-41)', () => {
+  test('explicit settings.maxAttempts takes precedence over global configuration', async () => {
+    await withGlobalConfig(
+      new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, '1').build(),
+      async () => {
+        const transport = new FakeTransport([
+          countingResponse(503).response,
+          countingResponse(503).response,
+          countingResponse(200).response,
+        ]);
+        const descriptor = retryStep({
+          settings: {maxAttempts: 2, fixedDelayMs: 0},
+        });
+
+        await runThrough(descriptor, transport);
+
+        expect(transport.sendCount).toBe(2);
+      },
+    );
+  });
+
+  test('per-call RequestOptions.maxRetries takes precedence over global configuration', async () => {
+    await withGlobalConfig(
+      new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, '1').build(),
+      async () => {
+        const transport = new FakeTransport([
+          countingResponse(503).response,
+          countingResponse(503).response,
+          countingResponse(200).response,
+        ]);
+        const descriptor = retryStep({settings: {fixedDelayMs: 0}});
+        const options = RequestOptions.newBuilder().maxRetries(2).build();
+
+        await new Cursor({
+          steps: [descriptor],
+          transport,
+          request: GET,
+          context: aRequestContext(),
+          options,
+        }).advance();
+
+        expect(transport.sendCount).toBe(3);
+      },
+    );
+  });
+
+  test('falls back to 3 sends when CFG_KEY_MAX_RETRY_ATTEMPTS is invalid or < 1', async () => {
+    for (const bad of ['0', '-1', 'not-a-number']) {
+      await withGlobalConfig(
+        new ConfigurationBuilder().put(CFG_KEY_MAX_RETRY_ATTEMPTS, bad).build(),
+        async () => {
+          const transport = new FakeTransport([
+            countingResponse(503).response,
+            countingResponse(503).response,
+            countingResponse(503).response,
+            countingResponse(200).response,
+          ]);
+          const descriptor = retryStep({settings: {fixedDelayMs: 0}});
+
+          const response = await runThrough(descriptor, transport);
+
+          expect(transport.sendCount).toBe(3);
+          expect(response.status.code).toBe(503);
+        },
+      );
+    }
   });
 });
