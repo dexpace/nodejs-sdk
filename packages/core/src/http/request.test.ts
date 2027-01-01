@@ -9,9 +9,11 @@
 // immutability)
 import {describe, expect, test} from 'bun:test';
 import fc from 'fast-check';
-import {stringBody} from '../body/simple-bodies.js';
+import type {Body} from '../body/body.js';
+import {byteArrayBody, stringBody} from '../body/simple-bodies.js';
 import {Request} from './request.js';
 import {Headers} from './headers.js';
+import type {Method} from './method.js';
 import {
   RequiredFieldError,
   UrlConstructionError,
@@ -76,6 +78,226 @@ describe('method defaulting (HTTP-8)', () => {
         .body(stringBody('x'))
         .build(),
     ).toThrow('method is required');
+  });
+});
+
+describe('runtime method validation for plain JavaScript callers (HTTP-2, HTTP-7, HTTP-9)', () => {
+  test('accepts every canonical uppercase Method', () => {
+    const valid: readonly Method[] = [
+      'GET',
+      'HEAD',
+      'POST',
+      'PUT',
+      'DELETE',
+      'CONNECT',
+      'OPTIONS',
+      'TRACE',
+      'PATCH',
+    ];
+    for (const method of valid) {
+      const request = Request.newBuilder()
+        .method(method)
+        .url('https://example.com')
+        .build();
+      expect(request.method).toBe(method);
+    }
+  });
+
+  test('rejects lower-case, mixed-case, unknown, empty, and prototype-named methods with TypeError', () => {
+    const invalid = [
+      'get',
+      'post',
+      'head',
+      'put',
+      'delete',
+      'patch',
+      'options',
+      'trace',
+      'connect',
+      'Get',
+      'Post',
+      ' GET ',
+      'INVALID',
+      '',
+      'constructor',
+      'toString',
+      '__proto__',
+    ];
+    for (const bad of invalid) {
+      expect(() =>
+        Request.newBuilder().method(bad as unknown as Method),
+      ).toThrow(TypeError);
+      expect(() =>
+        Request.newBuilder().method(bad as unknown as Method),
+      ).toThrow(/expected an uppercase Method \(GET, HEAD, POST/);
+    }
+  });
+});
+
+describe('runtime method edge cases (HTTP-7, HTTP-9)', () => {
+  test('escapes control characters when reporting an invalid string method', () => {
+    let caught: unknown;
+    try {
+      Request.newBuilder().method('GET\r\n' as unknown as Method);
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TypeError);
+    expect((caught as TypeError).message).not.toContain('\r');
+    expect((caught as TypeError).message).not.toContain('\n');
+    expect((caught as TypeError).message).toContain('"GET\\r\\n"');
+  });
+
+  test('rejects non-string method values without throwing from message formatting', () => {
+    const nonStrings: readonly unknown[] = [
+      123,
+      true,
+      null,
+      undefined,
+      {},
+      [],
+      Symbol('GET'),
+      1n,
+      Object.create(null),
+    ];
+    for (const bad of nonStrings) {
+      expect(() => Request.newBuilder().method(bad as Method)).toThrow(
+        TypeError,
+      );
+    }
+  });
+
+  test('rejects lower-case get/post with a body eagerly in the builder', () => {
+    expect(() =>
+      Request.newBuilder()
+        .method('get' as unknown as Method)
+        .url('https://example.com')
+        .body(stringBody('x'))
+        .build(),
+    ).toThrow(TypeError);
+    expect(() =>
+      Request.newBuilder()
+        .method('post' as unknown as Method)
+        .url('https://example.com')
+        .body(stringBody('x'))
+        .build(),
+    ).toThrow(TypeError);
+  });
+
+  test('a rejected method() call leaves previously set builder state intact', () => {
+    const builder = Request.newBuilder()
+      .method('POST')
+      .url('https://example.com');
+    expect(() => builder.method('invalid' as unknown as Method)).toThrow(
+      TypeError,
+    );
+    expect(builder.build().method).toBe('POST');
+  });
+});
+
+describe('runtime body validation for plain JavaScript callers (HTTP-2, HTTP-7)', () => {
+  test('rejects plain strings, numbers, null, arrays, and non-Body objects with TypeError', () => {
+    const invalidBodies: readonly unknown[] = [
+      'text',
+      '',
+      123,
+      true,
+      null,
+      [],
+      {},
+      {writeTo: 'not-a-function'},
+      new Uint8Array([1, 2, 3]),
+      Symbol('body'),
+      1n,
+      Object.create(null),
+    ];
+    for (const bad of invalidBodies) {
+      expect(() => Request.newBuilder().body(bad as Body)).toThrow(TypeError);
+      expect(() => Request.newBuilder().body(bad as Body)).toThrow(
+        /stringBody\(\).*byteArrayBody\(\)/,
+      );
+    }
+  });
+
+  test('never echoes string body content in the body() validation error', () => {
+    let caught: unknown;
+    try {
+      Request.newBuilder().body('super-secret-payload' as unknown as Body);
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TypeError);
+    expect((caught as TypeError).message).not.toContain('super-secret-payload');
+    expect((caught as TypeError).message).toContain('got string');
+  });
+
+  test('a rejected body() call leaves a previously valid body intact', () => {
+    const valid = stringBody('keep');
+    const builder = Request.newBuilder()
+      .method('POST')
+      .url('https://example.com')
+      .body(valid);
+    expect(() => builder.body('bad' as unknown as Body)).toThrow(TypeError);
+    expect(builder.build().body).toBe(valid);
+  });
+});
+
+describe('runtime body and headers acceptance/rejection (HTTP-2, HTTP-6)', () => {
+  test('accepts built-in Body instances, structural Body objects with writeTo, and undefined', () => {
+    const customBody: Body = {
+      kind: 'byte-array',
+      mediaType: 'application/octet-stream',
+      contentLength: 1,
+      replayable: true,
+      async writeTo(sink) {
+        const writer = sink.getWriter();
+        await writer.write(new Uint8Array([7]));
+        await writer.close();
+      },
+    };
+    const r1 = Request.newBuilder()
+      .method('POST')
+      .url('https://example.com')
+      .body(byteArrayBody(new Uint8Array([1])))
+      .build();
+    expect(r1.body?.kind).toBe('byte-array');
+
+    const r2 = Request.newBuilder()
+      .method('POST')
+      .url('https://example.com')
+      .body(customBody)
+      .build();
+    expect(r2.body).toBe(customBody);
+
+    const r3 = Request.newBuilder()
+      .method('POST')
+      .url('https://example.com')
+      .body(customBody)
+      .body(undefined)
+      .build();
+    expect(r3.body).toBeUndefined();
+  });
+
+  test('rejects non-Headers values in headers() with TypeError and does not echo values', () => {
+    const invalidHeaders: readonly unknown[] = [
+      {Authorization: 'Bearer top-secret'},
+      null,
+      undefined,
+      'X-Foo: bar',
+      [],
+      123,
+    ];
+    for (const bad of invalidHeaders) {
+      let caught: unknown;
+      try {
+        Request.newBuilder().headers(bad as Headers);
+      } catch (error: unknown) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(TypeError);
+      expect((caught as TypeError).message).toContain('Headers.newBuilder()');
+      expect((caught as TypeError).message).not.toContain('top-secret');
+    }
   });
 });
 

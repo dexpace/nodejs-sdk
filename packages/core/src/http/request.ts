@@ -4,8 +4,56 @@ import type {Body} from '../body/body.js';
 import type {Builder} from './builder.js';
 import {requireField} from './builder.js';
 import {UrlConstructionError, RequestBodyNotAllowedError} from './errors.js';
-import {type Method, isBodyForbidden} from './method.js';
+import {
+  type Method,
+  KNOWN_METHODS,
+  isBodyForbidden,
+  isKnownMethod,
+} from './method.js';
 import {Headers} from './headers.js';
+
+const ALLOWED_METHODS_LIST = KNOWN_METHODS.join(', ');
+
+function describeType(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+function describeMethod(value: unknown): string {
+  return typeof value === 'string'
+    ? JSON.stringify(value)
+    : describeType(value);
+}
+
+function validateMethod(method: unknown): Method {
+  if (isKnownMethod(method)) return method;
+  throw new TypeError(
+    `invalid HTTP method ${describeMethod(method)}: expected an uppercase Method (${ALLOWED_METHODS_LIST})`,
+  );
+}
+
+function validateHeaders(headers: unknown): Headers {
+  if (headers instanceof Headers) return headers;
+  throw new TypeError(
+    `invalid request headers: expected a Headers instance (e.g. Headers.newBuilder().build()), got ${describeType(headers)}`,
+  );
+}
+
+function validateBody(body: unknown): Body | undefined {
+  if (body === undefined) return undefined;
+  if (
+    typeof body !== 'object' ||
+    body === null ||
+    Array.isArray(body) ||
+    typeof (body as {readonly writeTo?: unknown}).writeTo !== 'function'
+  ) {
+    throw new TypeError(
+      `invalid request body: expected a Body with a writeTo() method (e.g. stringBody(), byteArrayBody(), or streamBody()) or undefined, got ${describeType(body)}`,
+    );
+  }
+  return body as Body;
+}
 
 function parseUrl(raw: string): URL {
   try {
@@ -153,11 +201,16 @@ export class RequestBuilder implements Builder<Request> {
   /**
    * Sets the request method.
    *
-   * @param method - the method to use.
+   * Validated at runtime against the canonical uppercase {@link Method} set (HTTP-7/HTTP-9), so
+   * plain JavaScript callers passing lower-case names, unknown tokens, or non-strings fail here
+   * rather than diverging across transports.
+   *
+   * @param method - one of the canonical uppercase HTTP methods.
    * @returns this builder, for chaining.
+   * @throws `TypeError` when `method` is not one of the recognized uppercase {@link Method} values.
    */
   method(method: Method): this {
-    this.#method = method;
+    this.#method = validateMethod(method);
     return this;
   }
 
@@ -180,20 +233,26 @@ export class RequestBuilder implements Builder<Request> {
    *
    * @param headers - the headers to send; already immutable, so held by reference.
    * @returns this builder, for chaining.
+   * @throws `TypeError` when `headers` is not a {@link Headers} instance.
    */
   headers(headers: Headers): this {
-    this.#headers = headers;
+    this.#headers = validateHeaders(headers);
     return this;
   }
 
   /**
    * Sets or clears the request body.
    *
+   * Validated at runtime when defined, so plain JavaScript callers passing a raw string, number,
+   * `null`, or plain object fail here rather than failing late inside `Transport.send()` as a
+   * retryable `TransportFailureError`.
+   *
    * @param body - the body, or `undefined` to clear it.
    * @returns this builder, for chaining.
+   * @throws `TypeError` when a defined `body` is not a {@link Body} object with a `writeTo` method.
    */
   body(body: Body | undefined): this {
-    this.#body = body;
+    this.#body = validateBody(body);
     return this;
   }
 
