@@ -30,7 +30,7 @@ import {Request} from '../http/request.js';
 import {Response} from '../http/response.js';
 import {Status} from '../http/status.js';
 import {CROSS_ORIGIN_MARKER_HEADER, originOf} from './cross-origin.js';
-import {decide, type RedirectContext} from './decide.js';
+import {decide, visitedKey, type RedirectContext} from './decide.js';
 import {NonReplayableBodyError, SchemeDowngradeError} from './errors.js';
 import {redirectSettings} from './settings.js';
 
@@ -109,7 +109,7 @@ function contextFor(
   return {
     currentRequest: request,
     seedOrigin: originOf(request.url),
-    visited: new Set([request.url.href]),
+    visited: new Set([visitedKey(request.method, request.url)]),
     redirectsFollowed: 0,
     ...overrides,
   };
@@ -177,7 +177,7 @@ describe('predicate override', () => {
       predicate: condition => {
         observed = true;
         expect(condition.redirectsFollowed).toBe(0);
-        expect(condition.visited.has('https://example.com/a')).toBe(true);
+        expect(condition.visited.has('GET https://example.com/a')).toBe(true);
         return true;
       },
     });
@@ -205,11 +205,11 @@ describe('predicate override', () => {
 
 describe('predicate override: the snapshot and the safety mechanics (REDIR-20)', () => {
   test('the condition snapshot is a defensive COPY -- a predicate cannot poison loop detection', () => {
-    const live = new Set(['https://example.com/a']);
+    const live = new Set(['GET https://example.com/a']);
     const settings = redirectSettings({
       predicate: condition => {
         // A predicate that casts the readonly type away and tries to pre-seed the visited set.
-        (condition.visited as Set<string>).add('https://example.com/b');
+        (condition.visited as Set<string>).add('GET https://example.com/b');
         return true;
       },
     });
@@ -221,7 +221,7 @@ describe('predicate override: the snapshot and the safety mechanics (REDIR-20)',
     );
 
     expect(decision.kind).toBe('follow'); // the injected entry never reached the live set, so /b is unvisited
-    expect(live.has('https://example.com/b')).toBe(false);
+    expect(live.has('GET https://example.com/b')).toBe(false);
   });
 
   test('the predicate does NOT bypass the safety mechanics (see the Deviation Ledger)', () => {
@@ -407,7 +407,10 @@ describe('Location resolution -- totality and configuration', () => {
 describe('loop detection', () => {
   test('a Location matching an already-visited URI returns-current (REDIR-16)', () => {
     const context = contextFor(aRequest({url: 'https://example.com/a'}), {
-      visited: new Set(['https://example.com/a', 'https://example.com/b']),
+      visited: new Set([
+        'GET https://example.com/a',
+        'GET https://example.com/b',
+      ]),
     });
     expect(
       decide(
@@ -428,6 +431,77 @@ describe('loop detection', () => {
         aResponse(302, 'https://example.com/a'),
         context,
         redirectSettings(),
+      ),
+    ).toEqual({
+      kind: 'return-current',
+      reason: 'loop-detected',
+    });
+  });
+});
+
+describe('loop detection -- method-keyed visited set (REDIR-16 deviation)', () => {
+  test('a 303 from POST to the same URL is NOT a loop because the follow-up is GET (PRG)', () => {
+    const request = aRequest({
+      method: 'POST',
+      url: 'https://example.com/form',
+      body: stringBody('x'),
+    });
+    const decision = decide(
+      aResponse(303, '/form'),
+      contextFor(request),
+      redirectSettings({allow303: true}),
+    );
+    expect(decision.kind).toBe('follow');
+    if (decision.kind === 'follow') {
+      expect(decision.nextRequest.method).toBe('GET');
+      expect(decision.nextRequest.url.href).toBe('https://example.com/form');
+    }
+  });
+
+  test('a 302 after a 303 PRG back to the same URL IS a loop once GET is in visited', () => {
+    const request = aRequest({method: 'GET', url: 'https://example.com/form'});
+    const context = contextFor(request, {
+      visited: new Set([
+        'POST https://example.com/form',
+        'GET https://example.com/form',
+      ]),
+      redirectsFollowed: 1,
+    });
+    expect(
+      decide(aResponse(302, '/form'), context, redirectSettings()),
+    ).toEqual({
+      kind: 'return-current',
+      reason: 'loop-detected',
+    });
+  });
+
+  test('a 303 from GET to the same URL IS a loop because the follow-up stays GET', () => {
+    const request = aRequest({method: 'GET', url: 'https://example.com/form'});
+    expect(
+      decide(
+        aResponse(303, '/form'),
+        contextFor(request),
+        redirectSettings({allow303: true}),
+      ),
+    ).toEqual({
+      kind: 'return-current',
+      reason: 'loop-detected',
+    });
+  });
+
+  test('a 307 from POST to the same URL IS a loop because the follow-up preserves POST', () => {
+    const request = aRequest({
+      method: 'POST',
+      url: 'https://example.com/form',
+      body: stringBody('x'),
+    });
+    expect(
+      decide(
+        aResponse(307, '/form'),
+        contextFor(request),
+        redirectSettings({
+          allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+        }),
       ),
     ).toEqual({
       kind: 'return-current',
@@ -540,7 +614,10 @@ describe('scheme-downgrade guard', () => {
     const context: RedirectContext = {
       currentRequest: aRequest({url: 'https://example.com/mid'}),
       seedOrigin: originOf(new URL('http://example.com/a')),
-      visited: new Set(['http://example.com/a', 'https://example.com/mid']),
+      visited: new Set([
+        'GET http://example.com/a',
+        'GET https://example.com/mid',
+      ]),
       redirectsFollowed: 1,
     };
     const decision = decide(
@@ -787,7 +864,10 @@ describe('REDIR-3 measures eligibility against the CURRENT hop, not the original
     const second = decide(
       aResponse(301, 'https://example.com/c'),
       contextFor(first.nextRequest, {
-        visited: new Set([original.url.href, first.nextRequest.url.href]),
+        visited: new Set([
+          visitedKey(original.method, original.url),
+          visitedKey(first.nextRequest.method, first.nextRequest.url),
+        ]),
         redirectsFollowed: 1,
       }),
       settings,

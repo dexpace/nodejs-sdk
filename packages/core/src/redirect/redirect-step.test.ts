@@ -19,6 +19,7 @@ import {
   createRequestContext,
   type ExecutionContext,
 } from '../context/context.js';
+import {stringBody} from '../body/simple-bodies.js';
 import {streamBody} from '../body/stream-body.js';
 import {Headers} from '../http/headers.js';
 import type {Method} from '../http/method.js';
@@ -89,12 +90,17 @@ function withLocation(response: Response, location: string): Response {
  * A response whose body `cancel()` REJECTS with a non-`TypeError` -- the one thing `Response.close()`
  * is documented to rethrow. Models a transport releasing over an already-broken socket.
  */
-function hostileResponse(status: number, location: string): Response {
+function hostileResponse(
+  status: number,
+  location: string,
+  onCancel?: () => void,
+): Response {
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(Uint8Array.from([1]));
     },
     cancel() {
+      onCancel?.();
       throw CANCEL_FAILURE;
     },
   });
@@ -363,6 +369,155 @@ describe('redirectStep -- a failing release never masks the primary error', () =
 
     expect(error).toBeInstanceOf(SchemeDowngradeError); // NOT wrapped when nothing was suppressed
     expect(hop.cancelCount()).toBe(1);
+  });
+});
+
+describe('redirectStep -- rejecting close() on followed hops and non-replayable bodies', () => {
+  test('a rejecting close() on a followed redirect does not fail the call (REDIR-22)', async () => {
+    let cancelAttempts = 0;
+    const hop = hostileResponse(302, 'https://example.com/next', () => {
+      cancelAttempts += 1;
+    });
+    const final = countingResponse(200);
+    const transport = new FakeTransport([hop, final.response]);
+
+    const response = await runThrough(redirectStep(), transport);
+
+    expect(cancelAttempts).toBe(1);
+    expect(transport.sendCount).toBe(2);
+    expect(transport.calls[1]?.request.url.href).toBe(
+      'https://example.com/next',
+    );
+    expect(final.cancelCount()).toBe(0);
+    expect(response).toBe(final.response);
+  });
+
+  test('a rejecting close() keeps NonReplayableBodyError primary (REDIR-22b, RECOV-12)', async () => {
+    const oneShot = streamBody(
+      new ReadableStream<Uint8Array>({
+        start: c => {
+          c.close();
+        },
+      }),
+      undefined,
+      0,
+    );
+    const seed = Request.newBuilder()
+      .method('POST')
+      .url('https://example.com/start')
+      .body(oneShot)
+      .build();
+    const transport = new FakeTransport([
+      hostileResponse(307, 'https://example.com/next'),
+    ]);
+    const step = redirectStep({
+      allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+    });
+
+    const error = await rejectionOf(
+      new Cursor({
+        steps: [step],
+        transport,
+        request: seed,
+        context: aRequestContext(seed),
+      }).advance(),
+    );
+
+    const suppressed = error as SuppressedErrorLike;
+    expect(suppressed.error).toBeInstanceOf(NonReplayableBodyError);
+    expect(suppressed.suppressed).toBe(CANCEL_FAILURE);
+  });
+});
+
+function postFormRequest(): Request {
+  return Request.newBuilder()
+    .method('POST')
+    .url('https://example.com/form')
+    .headers(
+      Headers.newBuilder()
+        .add('Content-Type', 'application/x-www-form-urlencoded')
+        .build(),
+    )
+    .body(stringBody('field=value'))
+    .build();
+}
+
+function runPostForm(
+  step: StepDescriptor,
+  transport: FakeTransport,
+): Promise<Response> {
+  const seed = postFormRequest();
+  return new Cursor({
+    steps: [step],
+    transport,
+    request: seed,
+    context: aRequestContext(seed),
+  }).advance();
+}
+
+describe('redirectStep -- method-keyed loop detection (REDIR-16 deviation)', () => {
+  test('POST /form -> 303 /form -> GET /form -> 200 succeeds (Post-Redirect-Get)', async () => {
+    const hop = countingResponse(303);
+    const final = countingResponse(200);
+    const transport = new FakeTransport([
+      withLocation(hop.response, '/form'),
+      final.response,
+    ]);
+
+    const response = await runPostForm(
+      redirectStep({allow303: true}),
+      transport,
+    );
+
+    expect(transport.sendCount).toBe(2);
+    expect(transport.calls[0]?.request.method).toBe('POST');
+    expect(transport.calls[1]?.request.method).toBe('GET');
+    expect(transport.calls[1]?.request.url.href).toBe(
+      'https://example.com/form',
+    );
+    expect(transport.calls[1]?.request.body).toBeUndefined();
+    expect(hop.cancelCount()).toBe(1);
+    expect(final.cancelCount()).toBe(0);
+    expect(response).toBe(final.response);
+  });
+
+  test('POST /form -> 303 /form -> GET /form -> 302 /form detects the loop on the second GET', async () => {
+    const hop1 = countingResponse(303);
+    const hop2 = countingResponse(302);
+    const loopResponse = withLocation(hop2.response, '/form');
+    const transport = new FakeTransport([
+      withLocation(hop1.response, '/form'),
+      loopResponse,
+    ]);
+
+    const response = await runPostForm(
+      redirectStep({allow303: true}),
+      transport,
+    );
+
+    expect(transport.sendCount).toBe(2);
+    expect(transport.calls[0]?.request.method).toBe('POST');
+    expect(transport.calls[1]?.request.method).toBe('GET');
+    expect(hop1.cancelCount()).toBe(1);
+    expect(hop2.cancelCount()).toBe(0);
+    expect(response).toBe(loopResponse);
+  });
+
+  test('POST /form -> 307 /form with POST allowed is detected as a loop', async () => {
+    const hop = countingResponse(307);
+    const loopResponse = withLocation(hop.response, '/form');
+    const transport = new FakeTransport([loopResponse]);
+
+    const response = await runPostForm(
+      redirectStep({
+        allowedMethods: new Set<Method>(['GET', 'HEAD', 'POST']),
+      }),
+      transport,
+    );
+
+    expect(transport.sendCount).toBe(1);
+    expect(hop.cancelCount()).toBe(0);
+    expect(response).toBe(loopResponse);
   });
 });
 

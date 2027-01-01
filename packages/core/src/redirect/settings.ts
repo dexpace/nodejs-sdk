@@ -10,7 +10,8 @@ import {DEFAULT_ALLOWED_METHODS} from './codes.js';
  * REDIR-20's read-only condition snapshot. Allocated for EVERY recognized 3xx -- including one carrying
  * no usable `Location` -- and never on the non-redirect fast path (REDIR-21).
  *
- * `visited` is insertion-ordered and includes the current request's URI.
+ * `visited` is insertion-ordered and holds each seen `(method, normalized URI)` key
+ * (`"${method} ${url.href}"`), including the current request's.
  *
  * @public
  */
@@ -19,7 +20,7 @@ export interface RedirectCondition {
   readonly response: Response;
   /** How many hops this call has already followed, before the one under consideration. */
   readonly redirectsFollowed: number;
-  /** Every URI seen on this call, insertion-ordered, including the current request's (REDIR-19). */
+  /** Every `(method, normalized URI)` key seen on this call, insertion-ordered, including the current request's (REDIR-20). */
   readonly visited: ReadonlySet<string>;
 }
 

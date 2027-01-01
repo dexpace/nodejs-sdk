@@ -8,6 +8,7 @@ import {releaseQuietly, withReleaseFailure} from '../recovery/release.js';
 import {originOf} from './cross-origin.js';
 import {
   decide,
+  visitedKey,
   type Decision,
   type RedirectContext,
   type RedirectStopReason,
@@ -157,8 +158,9 @@ function emitFollowEvents(
  * the step may re-drive the downstream chain an unknown number of times and `next()`'s single-invocation
  * guard would trip on the second hop (PIPE-15).
  *
- * **Response lifecycle** (PIPE-40/REDIR-22): a superseded intermediate response is closed before the next
- * hop's dispatch; on `'fail'` the current response is closed before the error propagates; on every
+ * **Response lifecycle** (PIPE-40/REDIR-22): a superseded intermediate response is closed quietly
+ * (`releaseQuietly`) before the next hop's dispatch so a teardown failure on a discarded hop cannot
+ * abort the call; on `'fail'` the current response is closed before the error propagates; on every
  * `'return-current'` outcome -- not-a-redirect, opted-out, malformed or missing Location, loop detected,
  * hop cap reached -- the response is returned OPEN, the caller's to close. Close-responsibility passes
  * outward.
@@ -185,7 +187,7 @@ function emitFollowEvents(
  *
  * **Exceeding `maxHops` does NOT throw** (REDIR-17). The hop cap returns the current 3xx response to
  * the caller unfollowed, which is also what `maxHops: 0` reduces to -- there is no separate "disable
- * redirects" branch. `decide.ts:205` is the gate. Stated here rather than after the tags below
+ * redirects" branch. `decide.ts` is the gate. Stated here rather than after the tags below
  * because TSDoc folds trailing prose into the preceding block tag, where it would render as part of
  * a `@throws` description in the emitted `.d.ts`.
  *
@@ -211,7 +213,9 @@ export function redirectStep(
       );
       const seedUrl = seedRequest.url;
       const seedOrigin = originOf(seedUrl);
-      const visited = new Set<string>([seedUrl.href]);
+      const visited = new Set<string>([
+        visitedKey(seedRequest.method, seedUrl),
+      ]);
       let request: Request = seedRequest;
       let redirectsFollowed = 0;
 
@@ -249,8 +253,10 @@ export function redirectStep(
           redirectsFollowed + 1,
         );
 
-        await response.close();
-        visited.add(decision.nextRequest.url.href);
+        await releaseQuietly(response);
+        visited.add(
+          visitedKey(decision.nextRequest.method, decision.nextRequest.url),
+        );
         redirectsFollowed += 1;
         request = decision.nextRequest;
       }

@@ -15,11 +15,23 @@ import {NonReplayableBodyError, SchemeDowngradeError} from './errors.js';
 import type {RedirectCondition, RedirectSettings} from './settings.js';
 
 /**
+ * Canonical cycle-detection key for a `(method, URL)` hop pair. Keying on both the method and the
+ * WHATWG-normalized `URL.href` lets a 303 Post-Redirect-Get follow `POST /form -> 303 /form -> GET /form`
+ * while still catching every true cycle (e.g. a subsequent `GET /form`, `GET /a -> 302 /a`, or
+ * `POST /form -> 307 /form`). Recorded as a deliberate `REDIR-16` deviation in `docs/deviations.md`.
+ *
+ * @internal
+ */
+export function visitedKey(method: Method, url: URL): string {
+  return `${method} ${url.href}`;
+}
+
+/**
  * Everything one hop's decision reads, bundled: `decide()` would otherwise take five positional
  * parameters against the codebase's `max-params: 3`.
  *
  * `seedOrigin` is the ORIGINAL request's origin and never advances with the chain (REDIR-8); `visited`
- * is the step's live cycle-detection set, seeded with the seed request's URI (REDIR-16).
+ * is the step's live cycle-detection set, seeded with the seed request's {@link visitedKey} (REDIR-16).
  *
  * @internal
  */
@@ -161,15 +173,15 @@ function nextHopHeaders(headers: Headers, crossOrigin: boolean): Headers {
 
 interface FollowPlan {
   readonly target: URL;
+  readonly method: Method;
   readonly status: number;
   readonly crossOrigin: boolean;
 }
 
 /** REDIR-3/REDIR-4 preserve method and body; REDIR-5 forces GET and drops the body. */
 function buildFollowRequest(current: Request, plan: FollowPlan): Request {
-  const {target, status, crossOrigin} = plan;
+  const {target, method, status, crossOrigin} = plan;
   const is303 = status === 303;
-  const method: Method = is303 ? 'GET' : current.method;
   let headers = nextHopHeaders(current.headers, crossOrigin);
   if (is303) headers = stripContentHeaders(headers);
   const builder = current
@@ -193,7 +205,7 @@ function buildFollowRequest(current: Request, plan: FollowPlan): Request {
  *    snapshot and is offered to a configured predicate, EVEN with no usable Location. A configured
  *    predicate's boolean return IS the decision, replacing `isEligibleByCode`.
  * 3. **Location resolution** (REDIR-12/13/14/18/19), including the followable-scheme gate.
- * 4. **Loop detection** (REDIR-16).
+ * 4. **Loop detection** (REDIR-16), keyed on `(nextMethod, target)` via {@link visitedKey}.
  * 5. **Hop cap** (REDIR-17) -- the one gate `maxHops: 0` always fails, which is what "disables redirect
  *    following entirely" reduces to; no separate branch.
  * 6. **Scheme-downgrade guard** (REDIR-15), keyed to the CURRENT hop's scheme, not the seed's. This is a
@@ -222,7 +234,8 @@ export function decide(
   context: RedirectContext,
   settings: RedirectSettings,
 ): Decision {
-  if (!isRecognizedRedirect(response.status.code)) {
+  const status = response.status.code;
+  if (!isRecognizedRedirect(status)) {
     return RETURN_CURRENT['not-a-redirect'];
   }
 
@@ -238,7 +251,7 @@ export function decide(
   };
   const eligible =
     settings.predicate === undefined
-      ? isEligibleByCode(response.status.code, currentRequest.method, settings)
+      ? isEligibleByCode(status, currentRequest.method, settings)
       : settings.predicate(condition);
   if (!eligible) return RETURN_CURRENT['not-eligible'];
 
@@ -249,7 +262,10 @@ export function decide(
     currentUrl,
   );
   if (target === null) return RETURN_CURRENT['malformed-location'];
-  if (visited.has(target.href)) return RETURN_CURRENT['loop-detected'];
+  const nextMethod: Method = status === 303 ? 'GET' : currentRequest.method;
+  if (visited.has(visitedKey(nextMethod, target))) {
+    return RETURN_CURRENT['loop-detected'];
+  }
   if (redirectsFollowed + 1 > settings.maxHops) {
     return RETURN_CURRENT['hop-cap'];
   }
@@ -265,7 +281,6 @@ export function decide(
     };
   }
 
-  const status = response.status.code;
   const body = currentRequest.body;
   if (status !== 303 && body !== undefined && !body.replayable) {
     return {kind: 'fail', error: new NonReplayableBodyError(target.href)};
@@ -276,6 +291,7 @@ export function decide(
     kind: 'follow',
     nextRequest: buildFollowRequest(currentRequest, {
       target,
+      method: nextMethod,
       status,
       crossOrigin,
     }),
