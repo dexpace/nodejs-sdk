@@ -21,7 +21,10 @@ import {
 } from '@dexpace/core';
 // `sleepInChunks` is @internal with no public subpath, so it is reached by direct `dist/` path,
 // per this suite's import rule.
-import {sleepInChunks} from '../../packages/core/dist/config/clock.js';
+import {
+  MAX_SLEEP_MS,
+  sleepInChunks,
+} from '../../packages/core/dist/config/clock.js';
 
 const UUID_V4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -160,6 +163,63 @@ describe('defaultClock.sleep on Node timers and AbortSignal (CFG-17)', () => {
     await rejectionOf(pending);
 
     assert.equal(pendingTimers(), before);
+  });
+
+  it('rounds fractional durations up with Math.ceil before calling Node setTimeout (#149)', async () => {
+    const original = globalThis.setTimeout;
+    const delays = [];
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      delays.push(delay);
+      queueMicrotask(() => {
+        callback(...args);
+      });
+      return 0;
+    };
+    try {
+      await defaultClock.sleep(3.9);
+      await defaultClock.sleep(0.1);
+      await defaultClock.sleep(0);
+      await defaultClock.sleep(-0);
+      await defaultClock.sleep(3);
+      await defaultClock.sleep(3.9, new AbortController().signal);
+      await defaultClock.sleep(MAX_SLEEP_MS + 0.5);
+    } finally {
+      globalThis.setTimeout = original;
+    }
+
+    assert.deepEqual(delays, [4, 1, 0, 0, 3, 4, MAX_SLEEP_MS, 1]);
+    assert.equal(Object.is(delays[2], 0), true);
+    assert.equal(Object.is(delays[3], 0), true);
+    assert.ok(
+      (await rejectionOf(defaultClock.sleep(-0.1))) instanceof RangeError,
+    );
+  });
+
+  it('does not systematically wake early for fractional durations on Node timers (#149)', async () => {
+    // Node's setTimeout truncates fractional delays (3.9 -> 3), waking early in >80% of runs
+    // without Math.ceil. Rounding up schedules 4ms so 3.9ms waits do not systematically wake early.
+    const runs = 50;
+    let early39 = 0;
+    for (let i = 0; i < runs; i += 1) {
+      const start = defaultClock.monotonic();
+      await defaultClock.sleep(3.9);
+      if (defaultClock.monotonic() - start < 3.9) early39 += 1;
+    }
+    assert.ok(
+      early39 <= 5,
+      `expected defaultClock.sleep(3.9) not to systematically wake early, but ${early39}/${runs} woke before 3.9ms`,
+    );
+
+    let early01 = 0;
+    for (let i = 0; i < 20; i += 1) {
+      const start = defaultClock.monotonic();
+      await defaultClock.sleep(0.1);
+      if (defaultClock.monotonic() - start < 0.1) early01 += 1;
+    }
+    assert.ok(
+      early01 <= 4,
+      `expected defaultClock.sleep(0.1) not to systematically wake early, but ${early01}/20 woke before 0.1ms`,
+    );
   });
 });
 
