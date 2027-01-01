@@ -189,6 +189,9 @@ function composeQuery(
  * @throws {@link RequestBodyNotAllowedError} when the descriptor pairs a body with GET, HEAD, TRACE
  * or CONNECT (HTTP-7). Assembly ends at `Request.Builder.build()`, so that builder's validation is
  * this function's validation.
+ * @throws `TypeError` when `operation.method` is not a recognized uppercase {@link Method},
+ * `operation.headers` is defined and not a {@link Headers} instance, or `operation.body` is
+ * defined and not a {@link Body} with a `writeTo` method.
  *
  * @public
  */

@@ -16,6 +16,43 @@ export type Method =
   | 'TRACE'
   | 'PATCH';
 
+const KNOWN_METHOD_MAP: Readonly<Record<Method, true>> = {
+  GET: true,
+  HEAD: true,
+  POST: true,
+  PUT: true,
+  DELETE: true,
+  CONNECT: true,
+  OPTIONS: true,
+  TRACE: true,
+  PATCH: true,
+};
+
+/**
+ * The canonical uppercase HTTP methods in declaration order (HTTP-9).
+ *
+ * Derived from a `Record<Method, true>` so adding a variant to {@link Method} without updating
+ * this list fails typechecking rather than silently rejecting the new method at runtime.
+ */
+export const KNOWN_METHODS: readonly Method[] = Object.freeze(
+  Object.keys(KNOWN_METHOD_MAP) as Method[],
+);
+
+const KNOWN_METHOD_SET: ReadonlySet<string> = new Set(KNOWN_METHODS);
+
+/**
+ * Reports whether an arbitrary runtime value is one of the canonical uppercase {@link Method}
+ * tokens. Plain JavaScript callers bypass TypeScript's literal union and can pass lower-case
+ * methods, unknown tokens, or non-strings; checking membership once here enforces HTTP-7 and
+ * HTTP-9 uniformly before a transport ever sees the request.
+ *
+ * @param value - the caller-supplied value to test.
+ * @returns `true` when `value` is a recognized uppercase {@link Method}.
+ */
+export function isKnownMethod(value: unknown): value is Method {
+  return typeof value === 'string' && KNOWN_METHOD_SET.has(value);
+}
+
 const IDEMPOTENT_METHODS: ReadonlySet<Method> = new Set([
   'GET',
   'HEAD',

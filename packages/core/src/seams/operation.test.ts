@@ -315,3 +315,34 @@ describe('a path-param value containing / is encoded, not split (property)', () 
     );
   });
 });
+
+describe('runtime validation forwarded through RequestBuilder (HTTP-7, HTTP-9)', () => {
+  test('rejects lower-case or unknown methods, plain-string bodies, and plain-object headers', () => {
+    expect(() =>
+      buildRequest('https://host', {
+        method: 'post' as unknown as 'POST',
+        pathTemplate: '/things',
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      buildRequest('https://host', {
+        method: 'INVALID' as unknown as 'POST',
+        pathTemplate: '/things',
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      buildRequest('https://host', {
+        method: 'POST',
+        pathTemplate: '/things',
+        body: 'text' as unknown as never,
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      buildRequest('https://host', {
+        method: 'POST',
+        pathTemplate: '/things',
+        headers: {'x-a': '1'} as unknown as never,
+      }),
+    ).toThrow(TypeError);
+  });
+});

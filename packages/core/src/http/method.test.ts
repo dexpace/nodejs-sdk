@@ -3,11 +3,44 @@
 // Exercises: HTTP-9 (idempotency classification, uppercase wire token)
 import {describe, expect, test} from 'bun:test';
 import {
+  KNOWN_METHODS,
+  isKnownMethod,
   isIdempotent,
   isBodyForbidden,
   methodWireToken,
   type Method,
 } from './method.js';
+
+describe('isKnownMethod', () => {
+  test('accepts every canonical uppercase Method', () => {
+    expect(KNOWN_METHODS).toHaveLength(9);
+    expect(Object.isFrozen(KNOWN_METHODS)).toBe(true);
+    for (const method of KNOWN_METHODS) {
+      expect(isKnownMethod(method)).toBe(true);
+    }
+  });
+
+  test('rejects lower-case, mixed-case, unknown, prototype-named, and non-string values', () => {
+    const invalid: readonly unknown[] = [
+      'get',
+      'post',
+      'Get',
+      ' GET ',
+      'INVALID',
+      '',
+      'constructor',
+      'toString',
+      '__proto__',
+      123,
+      null,
+      undefined,
+      {},
+      [],
+      Symbol('GET'),
+    ];
+    for (const bad of invalid) expect(isKnownMethod(bad)).toBe(false);
+  });
+});
 
 describe('isIdempotent', () => {
   test('GET, HEAD, OPTIONS, PUT, DELETE are idempotent', () => {
@@ -36,18 +69,7 @@ describe('isBodyForbidden', () => {
 
 describe('methodWireToken', () => {
   test('equals the uppercase method name for every method', () => {
-    const all: Method[] = [
-      'GET',
-      'HEAD',
-      'POST',
-      'PUT',
-      'DELETE',
-      'CONNECT',
-      'OPTIONS',
-      'TRACE',
-      'PATCH',
-    ];
-    for (const method of all)
+    for (const method of KNOWN_METHODS)
       expect(methodWireToken(method)).toBe(method.toUpperCase());
   });
 });
