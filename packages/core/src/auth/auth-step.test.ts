@@ -1753,3 +1753,210 @@ describe('authStep: cancellation (AUTH-30)', () => {
     expect(transport.sendCount).toBe(1);
   });
 });
+
+describe('authStep: failing bearer refresh cooldown (AUTH-37)', () => {
+  test('a failing expiring-zone refresh pauses retries for 3 s instead of hammering the provider (AUTH-37)', async () => {
+    let now = 0;
+    let calls = 0;
+    let shouldFail = false;
+    const credentials: AuthCredentialSet = {
+      bearer: {
+        provider: () => {
+          calls += 1;
+          if (shouldFail) return Promise.reject(new Error('idp degraded'));
+          return Promise.resolve(
+            createBearerToken(
+              `t${String(calls)}`,
+              calls === 1 ? 60_000 : 120_000,
+            ),
+          );
+        },
+      },
+    };
+    const descriptor = authStep({
+      credentials,
+      tiers: tiersFor('OAUTH2'),
+      clock: {now: () => now},
+    });
+    const transport = new FakeTransport(
+      Array.from({length: 104}, () => countingResponse(200).response),
+    );
+
+    // Prime at t=0 (expiresAt=60_000, default 30 s margin).
+    await runThrough(descriptor, transport);
+    expect(calls).toBe(1);
+
+    // Inside the 30 s refresh margin, provider fails: 100 calls over 2 s must invoke it ONCE.
+    shouldFail = true;
+    for (let i = 0; i < 100; i += 1) {
+      now = 35_000 + i * 20;
+      await runThrough(descriptor, transport);
+      await drainMacrotask();
+    }
+    expect(calls).toBe(2); // 1 prime + 1 failed refresh, not 101
+
+    // 2,999 ms after the failure at t=35_000: still inside the 3 s cooldown.
+    now = 37_999;
+    await runThrough(descriptor, transport);
+    await drainMacrotask();
+    expect(calls).toBe(2);
+
+    // Exactly 3,000 ms after the failure: cooldown has elapsed, provider is retried and recovers.
+    shouldFail = false;
+    now = 38_000;
+    await runThrough(descriptor, transport);
+    await drainMacrotask();
+    expect(calls).toBe(3);
+
+    // Next call stamps the freshly recovered token.
+    await runThrough(descriptor, transport);
+    expect(transport.calls.at(-1)?.request.headers.get('Authorization')).toBe(
+      'Bearer t3',
+    );
+  });
+});
+
+describe('authStep: refresh cooldown does not block recovery (AUTH-36/AUTH-37)', () => {
+  test('refresh cooldown does not block an expired-token fetch or a 401 refresh (AUTH-36/AUTH-37)', async () => {
+    let now = 0;
+    let calls = 0;
+    const credentials: AuthCredentialSet = {
+      bearer: {
+        provider: () => {
+          calls += 1;
+          if (calls === 1) {
+            return Promise.resolve(createBearerToken('t1', 60_000));
+          }
+          if (calls === 2) return Promise.reject(new Error('transient'));
+          if (calls === 3) {
+            return Promise.resolve(createBearerToken('t2', 90_000));
+          }
+          if (calls === 4) return Promise.reject(new Error('transient 2'));
+          return Promise.resolve(createBearerToken('t3', 150_000));
+        },
+      },
+    };
+    const descriptor = authStep({
+      credentials,
+      tiers: tiersFor('OAUTH2'),
+      clock: {now: () => now},
+    });
+    const challenged = challengeResponse(
+      401,
+      'WWW-Authenticate',
+      'Bearer realm="x"',
+    );
+    const transport = new FakeTransport([
+      countingResponse(200).response,
+      countingResponse(200).response,
+      countingResponse(200).response,
+      countingResponse(200).response,
+      challenged.response,
+      countingResponse(200).response,
+    ]);
+
+    await runThrough(descriptor, transport); // prime t1 (expiresAt=60_000)
+    now = 59_000; // expiring-zone refresh fails -> cooldown until 62_000
+    await runThrough(descriptor, transport);
+    await drainMacrotask();
+    expect(calls).toBe(2);
+
+    now = 60_001; // t1 is EXPIRED (1,001 ms after failure): must fetch immediately
+    await runThrough(descriptor, transport);
+    expect(calls).toBe(3);
+    expect(transport.calls[2]?.request.headers.get('Authorization')).toBe(
+      'Bearer t2',
+    );
+
+    now = 70_000; // t2 expiring-zone refresh fails -> cooldown until 73_000
+    await runThrough(descriptor, transport);
+    await drainMacrotask();
+    expect(calls).toBe(4);
+
+    now = 70_500; // 401 arrives 500 ms later -> must evict and fetch t3 immediately
+    await runThrough(descriptor, transport);
+    expect(calls).toBe(5);
+    expect(transport.calls[5]?.request.headers.get('Authorization')).toBe(
+      'Bearer t3',
+    );
+  });
+});
+
+describe('authStep: outbound arrival-time expiry validation (AUTH-35)', () => {
+  test('a token that expires during a slow outbound fetch is rejected and never sent (AUTH-35)', async () => {
+    let now = 1_000;
+    let calls = 0;
+    const credentials: AuthCredentialSet = {
+      bearer: {
+        provider: () => {
+          calls += 1;
+          if (calls === 1) {
+            now = 6_000; // slow fetch: valid at t=1_000, already expired at t=6_000
+            return Promise.resolve(
+              createBearerToken('expired-in-flight', 4_000),
+            );
+          }
+          return Promise.resolve(createBearerToken('fresh', 20_000));
+        },
+      },
+    };
+    const descriptor = authStep({
+      credentials,
+      tiers: tiersFor('OAUTH2'),
+      clock: {now: () => now},
+    });
+    const transport = new FakeTransport([countingResponse(200).response]);
+
+    const error = await rejectionOf(runThrough(descriptor, transport));
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+    expect(transport.sendCount).toBe(0);
+
+    await runThrough(descriptor, transport);
+    expect(transport.sendCount).toBe(1);
+    expect(transport.calls[0]?.request.headers.get('Authorization')).toBe(
+      'Bearer fresh',
+    );
+  });
+});
+
+describe('authStep: 401 arrival-time expiry validation (AUTH-35)', () => {
+  test('a token that expires during a slow 401 post-eviction fetch is rejected and never sent (AUTH-35)', async () => {
+    let now = 1_000;
+    let calls = 0;
+    const credentials: AuthCredentialSet = {
+      bearer: {
+        provider: () => {
+          calls += 1;
+          if (calls === 1) {
+            return Promise.resolve(createBearerToken('t1', 100_000));
+          }
+          now = 6_000; // slow 401 refresh: valid at t=1_000, expired by t=6_000
+          return Promise.resolve(
+            createBearerToken('expired-post-eviction', 4_000),
+          );
+        },
+      },
+    };
+    const descriptor = authStep({
+      credentials,
+      tiers: tiersFor('OAUTH2'),
+      clock: {now: () => now},
+    });
+    const challenged = challengeResponse(
+      401,
+      'WWW-Authenticate',
+      'Bearer realm="x"',
+    );
+    const transport = new FakeTransport([
+      challenged.response,
+      countingResponse(200).response,
+    ]);
+
+    const error = await rejectionOf(runThrough(descriptor, transport));
+
+    expect(error).toBeInstanceOf(AuthResolutionError);
+    expect(transport.sendCount).toBe(1); // expired replacement never reached the wire
+    expect(challenged.cancelCount()).toBe(1); // AUTH-32: challenge response closed before throw
+  });
+});

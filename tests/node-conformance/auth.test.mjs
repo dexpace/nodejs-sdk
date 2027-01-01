@@ -288,7 +288,7 @@ describe('single-flight cancellation over Node AbortSignal (AUTH-34)', () => {
     // request driving a long paginated sweep -- accumulates a dead listener per fetch until Node's
     // MaxListenersExceededWarning fires. The signal is never aborted here, so `{once: true}` cannot
     // do the cleanup for us: only the explicit removal can.
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache({now: () => 0});
     const controller = new AbortController();
 
     for (let round = 0; round < 12; round += 1) {
@@ -296,7 +296,6 @@ describe('single-flight cancellation over Node AbortSignal (AUTH-34)', () => {
       await cache.stamp({
         provider: () => Promise.resolve(token),
         marginMs: 0,
-        nowMs: 0,
         signal: controller.signal,
       });
       cache.evict(`Bearer t${round}`); // send the next round back down the fetch path
@@ -314,19 +313,17 @@ describe('single-flight cancellation over Node AbortSignal (AUTH-34)', () => {
         release = resolve;
       });
     };
-    const cache = new BearerTokenCache();
+    const cache = new BearerTokenCache({now: () => 0});
     const controller = new AbortController();
 
     const aborting = cache.stamp({
       provider,
       marginMs: 0,
-      nowMs: 0,
       signal: controller.signal,
     });
     const patient = cache.stamp({
       provider,
       marginMs: 0,
-      nowMs: 0,
       signal: undefined,
     });
     assert.equal(invocations, 1);

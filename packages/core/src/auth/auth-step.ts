@@ -195,8 +195,8 @@ export interface AuthStepSettings {
   /**
    * Wall-clock source for bearer expiry evaluation, injected so the three-zone policy is testable
    * through the step and not only through the cache directly. Reading `Date.now()` inside the cache
-   * would be a second, uncontrollable clock — `bearer-cache.ts` takes an injected `nowMs` precisely so
-   * its one caller can supply a controllable one, and this is that caller.
+   * would be a second, uncontrollable clock — `bearer-cache.ts` takes an injected `clock` so it
+   * reads current time before and after each fetch, and for refresh-failure cooldowns.
    *
    * Typed as the `now()` half of {@link Clock}, not a bare `() => number` and not the whole `Clock`:
    * `RetryStepOptions.clock` is a full `Clock`, and one instance has to satisfy both slots or a
@@ -260,7 +260,6 @@ interface StampContext {
   readonly credentials: AuthCredentialSet;
   readonly bearerCache: BearerTokenCache;
   readonly marginMs: number;
-  readonly nowMs: number;
   readonly signal: AbortSignal | undefined;
 }
 
@@ -319,7 +318,6 @@ async function preemptiveStamp(
       const token = await context.bearerCache.stamp({
         provider: bearer.provider,
         marginMs: bearer.marginMs ?? context.marginMs,
-        nowMs: context.nowMs,
         signal: context.signal,
       });
       return withHeader(request, 'Authorization', `Bearer ${token.token}`);
@@ -444,7 +442,6 @@ interface DefaultHookContext {
   readonly bearerCache: BearerTokenCache;
   readonly composing: ComposingHandler;
   readonly marginMs: number;
-  readonly nowMs: number;
   readonly signal: AbortSignal | undefined;
 }
 
@@ -491,7 +488,6 @@ async function oauth2ChallengeHook(
   const token = await context.bearerCache.refreshPostEviction({
     provider: bearer.provider,
     marginMs: bearer.marginMs ?? context.marginMs,
-    nowMs: context.nowMs,
     signal: context.signal,
   });
   return withHeader(request, headerName, `Bearer ${token.token}`);
@@ -774,7 +770,7 @@ export function authStep(settings: AuthStepSettings): StepDescriptor {
   // Built ONCE per installed step, not per request. The bearer cache is the one piece of shared
   // mutable state, and sharing it across calls is the point -- AUTH-34's single-flight coalescing only
   // works if concurrent calls meet at the same instance.
-  const bearerCache = new BearerTokenCache();
+  const bearerCache = new BearerTokenCache(settings.clock);
   const availableSchemes = availableSchemesOf(settings.credentials);
   const composing = composingHandler(buildHandlers(settings.credentials));
   validateMarginMs('authStep bearerMarginMs', settings.bearerMarginMs);
@@ -783,7 +779,6 @@ export function authStep(settings: AuthStepSettings): StepDescriptor {
     settings.credentials.bearer?.marginMs,
   );
   const bearerMarginMs = settings.bearerMarginMs ?? 30_000;
-  const readNow = settings.clock?.now.bind(settings.clock) ?? Date.now;
 
   return {
     type: AUTH_STEP_TYPE,
@@ -803,15 +798,11 @@ export function authStep(settings: AuthStepSettings): StepDescriptor {
         ),
         availableSchemes,
       );
-      // One clock read per hop, threaded into every expiry evaluation this hop performs, so the
-      // preemptive stamp and a challenge-driven refresh cannot disagree about "now" mid-call.
-      const nowMs = readNow();
       const stampContext: StampContext = {
         scheme,
         credentials: settings.credentials,
         bearerCache,
         marginMs: bearerMarginMs,
-        nowMs,
         signal,
       };
 
