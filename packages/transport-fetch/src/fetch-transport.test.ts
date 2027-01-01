@@ -429,3 +429,104 @@ describe('fetchTransport producer-failure race (TRANSPORT-9, SEAM-30)', () => {
     expect(dispatched?.aborted).toBe(false);
   });
 });
+
+/** Restores `globalThis.fetch`'s exact property descriptor after `body` finishes or throws. */
+async function withGlobalFetchRestored(
+  body: () => Promise<void> | void,
+): Promise<void> {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+  try {
+    await body();
+  } finally {
+    if (descriptor !== undefined) {
+      Object.defineProperty(globalThis, 'fetch', descriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, 'fetch');
+    }
+  }
+}
+
+function setGlobalFetch(value: unknown): void {
+  (globalThis as {fetch?: unknown}).fetch = value;
+}
+
+function fixedFetch(body: string): {
+  fetch: (this: unknown, input: string) => Promise<globalThis.Response>;
+  calls: {input: string; receiver: unknown}[];
+} {
+  const calls: {input: string; receiver: unknown}[] = [];
+  return {
+    calls,
+    fetch(this: unknown, input: string): Promise<globalThis.Response> {
+      calls.push({input, receiver: this});
+      return Promise.resolve(new globalThis.Response(body, {status: 200}));
+    },
+  };
+}
+
+describe('fetchTransport globalThis.fetch resolution', () => {
+  test('uses a globalThis.fetch replaced after construction', async () => {
+    const transport = fetchTransport();
+    const request = Request.newBuilder().url('http://127.0.0.1:1/late').build();
+    await withGlobalFetchRestored(async () => {
+      const mock = fixedFetch('from-mock');
+      setGlobalFetch(mock.fetch);
+      const response = await transport.send(request);
+      expect(response.status.code).toBe(200);
+      expect(await response.text()).toBe('from-mock');
+      expect(mock.calls.length).toBe(1);
+      expect(mock.calls[0]?.input).toBe('http://127.0.0.1:1/late');
+      expect(mock.calls[0]?.receiver).toBe(globalThis);
+    });
+  });
+
+  test('each send observes the current globalThis.fetch across replacements', async () => {
+    const transport = fetchTransport();
+    const request = Request.newBuilder().url('http://127.0.0.1:1/swap').build();
+    await withGlobalFetchRestored(async () => {
+      const first = fixedFetch('first');
+      const second = fixedFetch('second');
+      setGlobalFetch(first.fetch);
+      expect(await (await transport.send(request)).text()).toBe('first');
+      setGlobalFetch(second.fetch);
+      expect(await (await transport.send(request)).text()).toBe('second');
+      expect(first.calls.length).toBe(1);
+      expect(second.calls.length).toBe(1);
+    });
+  });
+
+  test('explicit options.fetch is unaffected by later globalThis.fetch replacement', async () => {
+    const explicit = recordingFetch();
+    const transport = fetchTransport({fetch: explicit.fetch});
+    const request = Request.newBuilder().url('http://127.0.0.1:1/pin').build();
+    await withGlobalFetchRestored(async () => {
+      const globalMock = fixedFetch('from-global');
+      setGlobalFetch(globalMock.fetch);
+      expect(await (await transport.send(request)).text()).toBe('ok');
+      expect(explicit.calls.length).toBe(1);
+      expect(globalMock.calls.length).toBe(0);
+    });
+  });
+});
+
+describe('fetchTransport missing globalThis.fetch', () => {
+  test('throws TypeError at construction when globalThis.fetch is absent and options.fetch is omitted', async () => {
+    await withGlobalFetchRestored(() => {
+      Reflect.deleteProperty(globalThis, 'fetch');
+      expect(() => fetchTransport()).toThrow(TypeError);
+      expect(fetchTransport({fetch: recordingFetch().fetch})).toBeDefined();
+    });
+  });
+
+  test('rejects with a terminal TypeError if globalThis.fetch is removed after construction', async () => {
+    const transport = fetchTransport();
+    const request = Request.newBuilder().url('http://127.0.0.1:1/gone').build();
+    await withGlobalFetchRestored(async () => {
+      Reflect.deleteProperty(globalThis, 'fetch');
+      const error = await rejection(transport.send(request));
+      expect(error).toBeInstanceOf(TypeError);
+      expect(isIoError(error)).toBe(false);
+      expect((error as Error).message).toContain('globalThis.fetch');
+    });
+  });
+});
