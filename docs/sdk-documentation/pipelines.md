@@ -30,9 +30,10 @@ interface StepContext {
 }
 ```
 
-`fork` is what separates a re-driving step from an ordinary one. `next` may be called once; a step
-that retries or follows a redirect calls `ctx.fork()` to obtain a fresh downstream chain per attempt.
-Retry, redirect and auth all use it. An ordinary step does not need it and should not take it.
+`fork` is what separates a re-driving pillar step from an ordinary one. `next` is one-shot; a pillar
+step that retries or follows a redirect calls `ctx.fork()` to obtain a fresh downstream chain per
+attempt. Retry, redirect and auth all use it. For ordinary (non-pillar) stages, `ctx.fork` is
+`undefined`.
 
 ## The sixteen stages
 
@@ -96,9 +97,14 @@ const requestId: Step = async (request, ctx) =>
   );
 
 const runtime = PipelineBuilder.seedFrom(standardResilience(fetchTransport()), 'flatten')
-  .append({type: Symbol('x-request-id'), stage: 'PRE_SERDE', fn: requestId})
+  .append({type: Symbol('x-request-id'), stage: 'PRE_REDIRECT', fn: requestId})
   .build();
 ```
+
+`PRE_REDIRECT` sits outside both `REDIRECT` and `RETRY`, so the step stamps one `X-Request-Id` per
+logical call and keeps it across retry attempts and redirect hops. Use `PRE_RETRY` instead if you
+want a fresh ID per redirect hop while still sharing it across retries; placing a UUID generator at
+a stage inside `RETRY` (such as `PRE_SERDE`) would mint a new ID on every retry attempt.
 
 `seedFrom(runtime, mode)` takes a **built** runtime and returns a builder seeded from it:
 
@@ -130,14 +136,24 @@ is what makes `'nest'` mode and `Paginator`'s `transport` field work on a full p
 
 ## Execution context
 
-A call promotes through three context shapes, and a step reads `ctx.context.kind` to know which it is
-in:
+`ExecutionContext` is a three-variant discriminated union modelling the promotion chain
+(`DispatchContext | RequestContext | ExchangeContext`):
 
 | `kind` | Shape adds | Meaning |
 |---|---|---|
 | `'dispatch'` | `key`, `instrumentation` | Before a request exists |
 | `'request'` | `request`, `operationName` | A request has been assembled |
 | `'exchange'` | the response side | A response has arrived |
+
+In practice, `Runtime.send()` promotes `'dispatch'` to `'request'` **before** starting the step walk
+and only promotes to `'exchange'` **after** the outermost step returns (immediately before closing
+the store entry in `finally`). A pipeline step therefore only ever observes
+`ctx.context.kind === 'request'` — never `'dispatch'` or `'exchange'`.
+
+Because that same `RequestContext` instance is shared by reference across every retry attempt and
+redirect hop, `ctx.context.request` always stays the **initial** request passed to `Runtime.send()`,
+even after a redirect or upstream step substitutes a replacement request. Read the step's `request`
+parameter to inspect the current in-flight request.
 
 All three carry the same `InstrumentationBundle`, so trace and span identity survive the promotions.
 `activateSpan(span)` returns a `Scope`; `getActiveSpan()` reads the current one. Propagation is
@@ -188,8 +204,9 @@ export const handBuilt: Runtime = new PipelineBuilder(
   LOGGING pillar asks again per transmission, and those spans are its children. Omitted, the pipeline
   carries the no-op bundle (`CTX-15`) and opens no span at all.
 - **`operationName`** is `CTX-16`'s advisory label. It is carried unchanged across every promotion,
-  readable from a custom step as `ctx.context.operationName`, and used to name the tracer the LOGGING
-  pillar asks for. It never influences the request, the dispatch decision, or the store key.
+  readable from a custom step as `ctx.context.operationName` once narrowed to
+  `ctx.context.kind === 'request'`, and used to name the tracer the LOGGING pillar asks for. It never
+  influences the request, the dispatch decision, or the store key.
 
 Both are per-pipeline, not per-call: build a second pipeline for a second operation name.
 `PipelineBuilder.seedFrom(runtime, 'flatten')` carries them over, since the flattened builder replaces
@@ -306,7 +323,7 @@ not show it.
 
 ## Testing a pipeline
 
-Nothing here needs a socket. A `Transport` is two methods, so the test double is a literal:
+Nothing here needs a socket. A `Transport` is two methods, so the test double can be a literal:
 
 ```typescript
 import {Protocol, Response, Status, type Transport} from '@dexpace/core';
@@ -323,12 +340,49 @@ const alwaysOk: Transport = {
 };
 ```
 
+You can also exercise the real transport adapters in-memory with a one-line test double:
+
+- **`fetchTransport({fetch})`** injects any `FetchLike` function without patching `globalThis.fetch`:
+
+  ```typescript
+  import {standardResilience} from '@dexpace/core';
+  import {fetchTransport} from '@dexpace/transport-fetch';
+
+  const client = standardResilience(
+    fetchTransport({
+      fetch: async () =>
+        new globalThis.Response(JSON.stringify({ok: true}), {
+          status: 200,
+          headers: {'content-type': 'application/json'},
+        }),
+    }),
+  );
+  ```
+
+- **`undiciTransport({dispatcher})`** accepts undici's `MockAgent` as a bring-your-own dispatcher:
+
+  ```typescript
+  import {standardResilience} from '@dexpace/core';
+  import {undiciTransport} from '@dexpace/transport-undici';
+  import {MockAgent} from 'undici';
+
+  const mockAgent = new MockAgent();
+  mockAgent.disableNetConnect();
+  mockAgent
+    .get('https://api.example.com')
+    .intercept({path: '/v1/things', method: 'GET'})
+    .reply(200, {ok: true}, {headers: {'content-type': 'application/json'}});
+
+  const client = standardResilience(undiciTransport({dispatcher: mockAgent}));
+  // Close `mockAgent` in test teardown — `undiciTransport` never closes a caller-supplied dispatcher.
+  ```
+
 Timing is testable without waiting: `retryStep({clock, random})` takes both seams, so a test drives
 the backoff schedule deterministically. `loggingStep({clock, logger, meter})` takes the same shape.
 
 Core does carry a scripted `FakeTransport` under `src/testing/`, but it is `@internal` and **not**
-exported from the barrel — it exists for core's own multi-attempt tests. A consumer writes the
-five-line literal above.
+exported from the barrel — it exists for core's own multi-attempt tests. A consumer uses one of the
+doubles above.
 
-`@dexpace/transport-conformance` is the other half of this, for transport authors rather than
-pipeline authors: see [`write-a-transport.md`](./write-a-transport.md).
+For implementing and verifying a custom `Transport` against the `TRANSPORT-N` contract, see
+[`write-a-transport.md`](./write-a-transport.md).

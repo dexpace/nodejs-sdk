@@ -128,7 +128,27 @@ test('the generated tsconfig turns on the flags the check depends on', () => {
     assert.equal(config.compilerOptions.noUnusedLocals, true);
     assert.equal(config.compilerOptions.module, 'NodeNext');
     assert.deepEqual(config.compilerOptions.types, []);
+    assert.equal(config.compilerOptions.paths, undefined);
   });
+});
+
+test('the generated tsconfig maps undici types when installed under transport-undici', () => {
+  withTree(
+    {
+      'a.md': SINGLE_LINE,
+      'packages/transport-undici/node_modules/undici/index.d.ts':
+        'export class MockAgent {}\n',
+    },
+    root => {
+      extract('out', ['a.md'], root);
+      const config = JSON.parse(
+        readFileSync(join(root, 'out', 'tsconfig.json'), 'utf8'),
+      );
+      assert.deepEqual(config.compilerOptions.paths, {
+        undici: ['../packages/transport-undici/node_modules/undici/index.d.ts'],
+      });
+    },
+  );
 });
 
 test('importLines marks a wrapped declaration, so an unused LOCAL is told from an unused IMPORT', () => {

@@ -307,27 +307,27 @@ describe('Cursor bidirectionality (PIPE-12)', () => {
   });
 });
 
+async function runSingleStep(descriptor: StepDescriptor): Promise<void> {
+  const request = aRequest('https://example.com');
+  await new Cursor({
+    steps: [descriptor],
+    transport: new RecordingTransport(aResponse(200)),
+    request,
+    context: createRequestContext(request),
+  }).advance();
+}
+
 describe('Cursor continuation reuse (PIPE-11, PIPE-15)', () => {
   test('a second call to the same next() throws CursorAlreadyAdvancedError', async () => {
-    const request = aRequest('https://example.com');
-    const context = createRequestContext(request);
     let capturedNext: Next | undefined;
-    const step: Step = async (_request, ctx) => {
-      capturedNext = ctx.next;
-      return ctx.next();
-    };
-    const descriptor: StepDescriptor = {
+    await runSingleStep({
       type: Symbol('probe'),
       stage: 'PRE_LOGGING',
-      fn: step,
-    };
-
-    await new Cursor({
-      steps: [descriptor],
-      transport: new RecordingTransport(aResponse(200)),
-      request,
-      context,
-    }).advance();
+      fn: async (_request, ctx) => {
+        capturedNext = ctx.next;
+        return ctx.next();
+      },
+    });
 
     invariant(
       capturedNext !== undefined,
@@ -337,29 +337,23 @@ describe('Cursor continuation reuse (PIPE-11, PIPE-15)', () => {
       (error: unknown) => error,
     );
     expect(rejection).toBeInstanceOf(CursorAlreadyAdvancedError);
+    const error = rejection as CursorAlreadyAdvancedError;
+    expect(error.stage).toBe('PRE_LOGGING');
+    expect(error.message).toContain('one-shot');
+    expect(error.message).not.toContain('fork()');
   });
 
   test('a second call to the same fork()-returned continuation throws CursorAlreadyAdvancedError', async () => {
-    const request = aRequest('https://example.com');
-    const context = createRequestContext(request);
     let capturedContinuation: Next | undefined;
-    const step: Step = async (_request, ctx) => {
-      invariant(ctx.fork !== undefined, 'pillar step must receive a fork');
-      capturedContinuation = ctx.fork();
-      return capturedContinuation();
-    };
-    const descriptor: StepDescriptor = {
+    await runSingleStep({
       type: Symbol('retry'),
       stage: 'RETRY',
-      fn: step,
-    };
-
-    await new Cursor({
-      steps: [descriptor],
-      transport: new RecordingTransport(aResponse(200)),
-      request,
-      context,
-    }).advance();
+      fn: async (_request, ctx) => {
+        invariant(ctx.fork !== undefined, 'pillar step must receive a fork');
+        capturedContinuation = ctx.fork();
+        return capturedContinuation();
+      },
+    });
 
     invariant(
       capturedContinuation !== undefined,
@@ -369,6 +363,9 @@ describe('Cursor continuation reuse (PIPE-11, PIPE-15)', () => {
       (error: unknown) => error,
     );
     expect(rejection).toBeInstanceOf(CursorAlreadyAdvancedError);
+    const error = rejection as CursorAlreadyAdvancedError;
+    expect(error.stage).toBe('RETRY');
+    expect(error.message).toContain('call fork() again');
   });
 });
 

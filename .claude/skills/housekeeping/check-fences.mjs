@@ -29,9 +29,15 @@
 // only as an illustration (`zod`) is reported and not counted as a failure: those packages
 // are legitimately absent from this workspace.
 
-import {mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import {execFileSync} from 'node:child_process';
-import {basename, dirname, join} from 'node:path';
+import {basename, dirname, join, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {assertWritable} from './guard.mjs';
 
@@ -44,6 +50,11 @@ const ROOT = execFileSync('git', ['rev-parse', '--show-toplevel'], {
 const SCRATCH = '.housekeeping-fences';
 const FENCE = /```(?:typescript|ts)\n([\s\S]*?)```/g;
 const ABSENT_MODULES = ['pino', 'debug', 'zod'];
+// Bun does not hoist package-scoped dependencies like `undici` (owned by `@dexpace/transport-undici`)
+// to the workspace root's `node_modules/`. Mapping it when present lets doc fences that import
+// `undici` (e.g. `MockAgent` test-double examples) typecheck against the real installed types rather
+// than being ignored.
+const UNDICI_TYPES = 'packages/transport-undici/node_modules/undici/index.d.ts';
 
 const DEFAULT_FILES = () =>
   execFileSync(
@@ -99,6 +110,11 @@ export function extract(dir, files, root = ROOT) {
     }
   }
 
+  const undiciPath = join(root, UNDICI_TYPES);
+  const paths = existsSync(undiciPath)
+    ? {undici: [relative(join(root, dir), undiciPath)]}
+    : undefined;
+
   writeFileSync(
     join(root, dir, 'tsconfig.json'),
     `${JSON.stringify(
@@ -117,6 +133,7 @@ export function extract(dir, files, root = ROOT) {
           noEmit: true,
           skipLibCheck: true,
           types: [],
+          ...(paths === undefined ? {} : {paths}),
         },
         include: ['*.ts'],
       },

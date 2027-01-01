@@ -73,55 +73,63 @@ does not look like a bug in your transport — it looks like a retryable network
 the caller's whole retry budget re-proving a permanent misconfiguration. The shared suite has a row
 per name.
 
-**4. Classify a native rejection with the shared table, not by hand** (`TRANSPORT-20`, `RETRY-2`).
-There are two kinds, and they are not the same kind of thing. An *exchange* that failed — connection
-refused, DNS, TLS, peer reset, read timeout — is the retryable `TransportFailureError`, which
-`TRANSPORT-20` makes a MUST. A *request* the client refused before dispatching — an unsupported
-scheme, a forbidden method, an argument its own validation rejects — can never succeed on a retry,
-and `retry/classify.ts` is an allow-list over `IoError`, so reporting it as anything outside that
-tree makes it non-retryable for free. Both shipped transports report it as a bare `TypeError` with
-the native error as `cause`, matching the `TypeError` they already raise for a misconfiguration
-caught at construction.
+**4. Separate failed exchanges from permanently invalid requests** (`TRANSPORT-20`, `RETRY-2`).
+There are two kinds of native rejection, and they are not the same kind of thing. An *exchange*
+that failed — connection refused, DNS, TLS, peer reset, read timeout — must surface as the retryable
+`TransportFailureError` (`TRANSPORT-20`). A *request* the client refused before dispatching — an
+unsupported scheme such as `ftp://`, a forbidden method, an argument its own validation rejects —
+can never succeed on a retry, and `retry/classify.ts` is an allow-list over `IoError`, so reporting
+it as anything outside that tree makes it non-retryable for free. Both shipped transports report a
+permanent request refusal as a bare `TypeError` with the native error as `{cause}`, matching the
+`TypeError` they raise for a misconfiguration caught at construction; errors that already descend
+from `DexpaceError` (such as a request-body producer failure) are rethrown unchanged.
 
-Telling the two apart is runtime-specific enough that you should not: call
-`toDispatchFailure(error, fallbackMessage)` from `@dexpace/transport-shared`. Node's global `fetch`
-reports an unsupported scheme as `TypeError: fetch failed` with an `unknown scheme` *cause* — the
-same top-level shape as a DNS failure — while Bun 1.3.14 reports it as
+Default to `TransportFailureError` for any rejection shape you do not positively recognize as a
+permanent argument error, so `TRANSPORT-20`'s MUST holds. Be careful with runtime differences:
+Node's global `fetch` reports an unsupported scheme as `TypeError: fetch failed` with a cause such
+as `unknown scheme` — the same top-level shape as a DNS failure — while Bun 1.3.14 reports it as
 `TypeError [ERR_INVALID_ARG_VALUE]` with no cause, and undici's dispatcher as
-`UND_ERR_INVALID_ARG`. The two shipped transports disagreed about `ftp://` until audit #67 / #82 for
-exactly that reason. The default is retryable, so a shape the table does not recognize keeps
-`TRANSPORT-20`'s MUST.
+`UND_ERR_INVALID_ARG` or `UND_ERR_NOT_SUPPORTED`. (Do not treat WHATWG's `'bad port'` reason as
+permanent if your transport runs on Node's `fetch`: port `1` is on WHATWG's blocked list, and a dead
+port probe is retryable.) See `packages/transport-shared/src/dispatch-classification.ts` in this
+repository for the internal classification table the two shipped transports share.
 
 **5. Map aborts to exactly two errors** (`TRANSPORT-3`/`TRANSPORT-4`/`TRANSPORT-8`). A timeout is the
 retryable `TransportFailureError`; a caller abort is the terminal `CancellationError`. A raw
-`DOMException` must never surface. `isTimeoutSignal(signal)` is how you tell them apart.
+`DOMException` must never surface. `composeSignal()` and `isTimeoutSignal(signal)` from
+`@dexpace/core` are the public helpers for composing deadlines and telling timeouts apart from caller
+aborts.
 
-**6. Dispatch over a fork of the caller's signal — and keep the fork even when there is no signal**
+**6. Dispatch over a per-send `AbortController` — even when the caller passed no signal**
 (`SEAM-16`, `TRANSPORT-9`). Both native clients tie a response body's lifetime to the signal they
 were given, so a caller who aborts a moment after `send()` resolves would find the body they already
-own torn out from under them. Fork the signal, forward the caller's abort through it, and detach at
-delivery.
+own torn out from under them. Create a local `AbortController` per dispatch, forward any composed
+caller/timeout signal's `abort` event into it, pass `controller.signal` to your native client, and
+detach the listener in `finally` at delivery so a post-delivery abort cannot reach the live response.
 
-The fork runs the other way too, and that half is easy to miss. When a streaming request-body
-producer fails while the native call is still pending, your `send()` rejects and nothing is left
-awaiting that call: a response arriving afterwards is dropped with its body neither read nor
-released, which is the leak `TRANSPORT-9` names. Abort the fork before you rethrow. That is why
-`forkSignal()` hands back a live signal even when the caller supplied none and no timeout was
-composed — a send with no signal at all is precisely the case where nothing could cancel it. Read
-whether the *caller* aborted before you pull the fork yourself, or every producer failure surfaces
-as a `CancellationError`; and let `detach()` latch the abort, so the second direction cannot become
-the `SEAM-16` violation the first one exists to prevent.
+The local controller runs the other way too, and that half is easy to miss. When a streaming
+request-body producer fails while the native call is still pending, your `send()` rejects and
+nothing is left awaiting that call: a response arriving afterwards is dropped with its body neither
+read nor released, which is the leak `TRANSPORT-9` names. Calling `controller.abort(error)` before
+you rethrow cancels the pending native call — which is why you need the local controller even when
+the caller supplied no signal and no timeout was set. Check whether the *caller's* signal aborted
+before pulling the local controller yourself (or every producer failure looks like a
+`CancellationError`), and latch detachment so a late internal abort cannot fire after delivery. See
+`packages/transport-shared/src/signal-fork.ts` in this repository for the internal reference
+implementation.
 
 **7. The caller owns the response body** (`BODY-15`). Return it live and unread. Do not buffer it, do
 not close it.
 
 **8. A response that can carry no body must report `body === null`** (`TRANSPORT-24`,
-`TRANSPORT-25`). The WHATWG null-body statuses — `101`, `103`, `204`, `205`, `304` — plus every
-`HEAD` response and a 2xx `CONNECT`. Do not forward whatever your native client produced: three of
-the four combinations the two shipped adapters meet disagree. undici's dispatcher always hands back
-a `BodyReadable`; Node's `fetch` returns `null`; Bun 1.3.14's `fetch` returns a live
-`ReadableStream`. `hasNoResponseBody(method, status)` in `@dexpace/transport-shared` is the rule, so
-that a consumer can branch on `null` instead of reading to discover there is nothing there.
+`TRANSPORT-25`). Pass `body(null)` whenever the request method is `'HEAD'`, the request method is
+`'CONNECT'` with a `2xx` status (`200`–`299`), or the status is one of the WHATWG/RFC 9110 null-body
+statuses (`101`, `103`, `204`, `205`, `304`). Do not forward whatever your native client produced:
+three of the four combinations the two shipped adapters meet disagree. undici's dispatcher always
+hands back a `BodyReadable`; Node's `fetch` returns `null`; Bun 1.3.14's `fetch` returns a live
+`ReadableStream`. Enforcing the rule yourself ensures a consumer can branch on `null` instead of
+reading to discover there is nothing there (see `packages/transport-shared/src/body-less.ts` in this
+repository for the internal helper used by the shipped transports).
 
 Whatever handle you then decline to expose is yours to release — `cancel()` it, `dump()` it — before
 you return. `Response.close()` is a no-op on a null body, so nobody else will, and an undrained
@@ -167,49 +175,53 @@ misconfiguration no retry can fix is then non-retryable for free. Declare it in 
 A transport-wide default timeout is the same shape of decision. It ends up in
 `AbortSignal.timeout()`, whose range is an integer in `1 .. 2**32 - 1`, and nothing downstream will
 check it for you: `RequestOptions.timeoutMs` is validated at its setter, so an unchecked
-`defaultTimeoutMs` is the last path by which `1.5` or `2**32` reaches a deadline — where Node throws
-a `RangeError` on the first send and Bun 1.3.14 quietly accepts it. Call
-`requireValidDefaultTimeoutMs(value)` from `@dexpace/transport-shared` first thing in your
-constructor, before anything is allocated.
+`defaultTimeoutMs` is the last path by which `1.5`, `0`, or `2**32` reaches a deadline — where Node
+throws a `RangeError` on the first send and Bun 1.3.14 quietly accepts it. Check
+`Number.isInteger(value) && value > 0 && value <= 2 ** 32 - 1` (when `value !== undefined`) first
+thing in your factory/constructor and throw a `TypeError` before allocating anything (see
+`packages/transport-shared/src/default-timeout.ts` in this repository).
 
 **13. Send a real `User-Agent`** (`NFR-15`), never a placeholder. `getBuildInfo()` supplies the tokens.
 
 ## Prove it
 
-Do not hand-roll the assertions. `@dexpace/transport-conformance` is the suite both shipped adapters
-run, which is what keeps them from drifting apart:
+If you only need an in-memory test double for application or pipeline tests, you do not need a
+custom transport at all — use `fetchTransport({fetch})` or `undiciTransport({dispatcher: mockAgent})`
+from [`pipelines.md`](./pipelines.md#testing-a-pipeline).
 
-```typescript
-import {runTransportConformanceSuite} from '@dexpace/transport-conformance';
-import {myTransport} from '../src/index.js';
+When you *are* implementing a custom `Transport` in an external package, note that
+`@dexpace/transport-conformance` is a **`private`, unpublished workspace package** inside this
+monorepo whose suite imports `bun:test`. It cannot be installed from npm and is only wired to
+in-repo transports run under Bun.
 
-runTransportConformanceSuite('my-transport', () => myTransport(), {
-  supportsInternalCancel: false, // TRANSPORT-8: a cancel path distinct from a caller abort
-  supportsProxy: false,          // TRANSPORT-30
-  dropsConnectionHeader: true,   // TRANSPORT-11: is `Connection` in your drop set?
-  // HTTP-35, required: the rows hand this values `AbortSignal.timeout()` refuses and expect your
-  // factory to refuse them too, rather than deferring the failure to the first send.
-  buildWithDefaultTimeoutMs: value => myTransport({defaultTimeoutMs: value}),
-  // TRANSPORT-30, optional: a proxy type your configuration can express and your client cannot
-  // honour. Omit it and the row asserts `supportsProxy` is false, rather than skipping.
-  // unsupportedProxy: {type: 'socks5', build: () => myTransport({proxy: socks5Proxy})},
-});
-```
+To verify an external transport against the `TRANSPORT-N` contract in
+`docs/product-spec/17-transport-adapter-conformance-contract.md`, run your own test runner
+(`node:test`, Vitest, Jest, or Bun) against a local `node:http` loopback server — plus a second
+loopback origin for cases that intentionally leave a socket half-closed so connection reuse cannot
+poison later tests. Use `packages/transport-conformance/src/run-suite.ts` and `fixtures.ts` in this
+repository as your checklist of scenarios, covering:
 
-Those capability entries are the clauses §17 scopes to a subset of transports, plus the one builder
-the suite needs to construct a deliberately misconfigured transport; everything else runs
-unconditionally. The suite starts its own fixture server, and a second one on a separate origin
-for the rows that deliberately leave a connection unusable — a client that reuses a poisoned
-connection otherwise fails thirty rows downstream, which is a debugging problem of a different order.
+- Redirect suppression (`301`/`302`/`303`/`307`/`308` returned untouched, never followed)
+- Outbound framing/forbidden header drops, per-header degrade on unsendable names, and drop logging by name only
+- Per-call timeouts (`TransportFailureError`), caller aborts (`CancellationError`), post-delivery abort isolation (`SEAM-16`), and native-internal cancellation if applicable
+- Permanent request refusals (e.g. `ftp://`, `CONNECT`) classified outside `IoError` vs. exchange failures (`TransportFailureError`)
+- Null-body responses (`HEAD`, `204`, `304`) returning `body === null` and releasing their underlying handle
+- Streaming request bodies, single-use/producer-failure cancellation (`TRANSPORT-9`/`TRANSPORT-19`), and `FileBodyDescriptor` short-read checks through `writeTo`
+- Construction-time rejection of invalid `defaultTimeoutMs` (`0`, `-1`, `1.5`, `2**32`, `NaN`) and unsupported proxy types, plus idempotent non-blocking `close()`
 
-The package is `private` and its `exports` name `./src/index.ts`, so it resolves unbuilt and is a
-`devDependency`.
+Inside this monorepo only, a workspace transport package under `packages/` adds
+`@dexpace/transport-conformance` as a `workspace:*` `devDependency` and invokes
+`runTransportConformanceSuite()` from a Bun test file (see
+`packages/transport-fetch/src/conformance.test.ts` and
+`packages/transport-undici/src/conformance.test.ts`).
 
-## Reuse the plumbing
+## Reference implementation in this repository
 
-`@dexpace/transport-shared` exists so the algorithm both adapters need exists once. Its exports are
-`@internal` and it is not a package to install directly, but reading it is the fastest way to see
-what a correct implementation of rules 2, 3, 4, 5, 6, 8, 9 and 12 looks like:
+`@dexpace/transport-shared` is an internal package shared by `@dexpace/transport-fetch` and
+`@dexpace/transport-undici` so the algorithms both adapters need exist once. **Every export is
+`@internal`, and it is not a package to install or import in external transports** — its API can
+change without notice. Reading its source under `packages/transport-shared/src/` is still the
+fastest way to see how the shipped transports implement rules 2, 3, 4, 5, 6, 8, 9, and 12:
 
 | Module | Concern |
 |---|---|
@@ -220,7 +232,7 @@ what a correct implementation of rules 2, 3, 4, 5, 6, 8, 9 and 12 looks like:
 | `body-less.ts` | Rule 8: which method/status pairs can carry no response body at all |
 | `abort-mapping.ts` | Rule 5's single mapping from an aborted signal to `TransportFailureError` or `CancellationError` |
 | `body-pump.ts` | Turning a `Body` into a request stream the transport owns, plus idempotent teardown for an abandoned producer |
-| `signal-fork.ts` | Rule 6's fork-and-detach |
+| `signal-fork.ts` | Rule 6's per-dispatch `AbortController` fork-and-detach |
 
 ## Package it
 

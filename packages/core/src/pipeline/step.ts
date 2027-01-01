@@ -12,8 +12,8 @@ import type {Stage} from './stage.js';
  * substitution sticks for every remaining step and the terminal dispatch for the rest of the current call.
  * Calling with no argument carries the current request through unchanged.
  *
- * One-shot: each handle advances the chain exactly once (PIPE-15). A step that needs to re-drive the
- * chain calls `ctx.fork()` again for a fresh handle rather than reusing this one.
+ * One-shot: each handle advances the chain exactly once (PIPE-15). A pillar step that needs to
+ * re-drive the chain calls `ctx.fork()` again for a fresh handle rather than reusing this one.
  *
  * @throws CursorAlreadyAdvancedError -- as a rejected promise -- when an already-invoked handle is
  *   invoked a second time (PIPE-11/PIPE-15).
@@ -44,10 +44,12 @@ export interface StepContext {
    */
   readonly fork?: (() => Next) | undefined;
   /**
-   * This call's execution context, at whichever promotion stage the drive has reached (CTX-1).
-   * Branch on `context.kind` to tell which: `'dispatch'` before a request exists, `'request'` once
-   * one is assembled, `'exchange'` once a response has arrived. Shared by reference across every
-   * fork, so it is the same object on every attempt and every hop.
+   * This call's execution context (CTX-1). Typed as the three-variant `ExecutionContext` union
+   * (`'dispatch' | 'request' | 'exchange'`), though `Runtime.send()` promotes to `'request'` before
+   * running the first step and only promotes to `'exchange'` after the outermost step returns — so
+   * a pipeline step only ever observes `context.kind === 'request'`. Shared by reference across
+   * every fork and redirect hop, so `context.request` remains the initial request passed to
+   * `Runtime.send()`; read the step's `request` parameter for the current in-flight request.
    */
   readonly context: ExecutionContext;
   /**

@@ -11,6 +11,7 @@ import {
   PillarCollisionError,
   ReservedStageError,
 } from './errors.js';
+import {PILLAR_STAGES, STAGE_ORDER} from './stage.js';
 
 describe('PillarCollisionError (PIPE-5)', () => {
   test('carries the stage and both colliding type symbols, extends DexpaceError', () => {
@@ -54,11 +55,33 @@ describe('CrossStageEditError (PIPE-18, PIPE-19)', () => {
 });
 
 describe('CursorAlreadyAdvancedError (PIPE-11, PIPE-15)', () => {
-  test('carries the stage of the step that reused its continuation', () => {
-    const error = new CursorAlreadyAdvancedError('RETRY');
+  test('carries the stage and advises calling fork() again for pillar stages', () => {
+    for (const stage of PILLAR_STAGES) {
+      const error = new CursorAlreadyAdvancedError(stage);
 
-    expect(error).toBeInstanceOf(DexpaceError);
-    expect(error.stage).toBe('RETRY');
+      expect(error).toBeInstanceOf(DexpaceError);
+      expect(error.stage).toBe(stage);
+      expect(error.message).toContain(`'${stage}'`);
+      expect(error.message).toContain('call fork() again');
+    }
+  });
+
+  test('explains next() is one-shot without telling ordinary stages to call fork()', () => {
+    const ordinaryStages = STAGE_ORDER.filter(
+      stage => !PILLAR_STAGES.has(stage),
+    );
+    expect(ordinaryStages.length).toBeGreaterThan(0);
+
+    for (const stage of ordinaryStages) {
+      const error = new CursorAlreadyAdvancedError(stage);
+
+      expect(error).toBeInstanceOf(DexpaceError);
+      expect(error.stage).toBe(stage);
+      expect(error.message).toContain(`'${stage}'`);
+      expect(error.message).toContain('one-shot');
+      expect(error.message).toContain('ctx.fork');
+      expect(error.message).not.toContain('fork()');
+    }
   });
 });
 

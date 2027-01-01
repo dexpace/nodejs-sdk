@@ -25,9 +25,12 @@ export interface Body {
    */
   readonly mediaType: string | undefined;
   /**
-   * The exact byte count `writeTo` will emit, or -1 when it is not known ahead of the write
-   * (BODY-35). A transport stamps this into `Content-Length`, so it must never disagree with the
-   * bytes actually written.
+   * The exact byte count `writeTo` will emit, or `-1` when it is not known ahead of the write
+   * (BODY-35). When known, it must never disagree with the bytes `writeTo` actually writes —
+   * `StreamBody` and `MultipartBody` enforce that invariant, and transports consult it when
+   * deciding whether to materialize a small replayable body (for which the native client emits
+   * `Content-Length`). Streamed bodies are framed chunked by the shipped transports without
+   * stamping `contentLength` into `Content-Length`.
    */
   readonly contentLength: number;
   /**
