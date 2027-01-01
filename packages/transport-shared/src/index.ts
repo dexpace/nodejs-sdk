@@ -11,6 +11,7 @@ export {
 } from './body-pump.js';
 export {requireValidDefaultTimeoutMs} from './default-timeout.js';
 export {
+  assertHttpScheme,
   isPermanentDispatchFailure,
   toDispatchFailure,
 } from './dispatch-classification.js';

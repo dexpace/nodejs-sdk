@@ -73,24 +73,26 @@ does not look like a bug in your transport — it looks like a retryable network
 the caller's whole retry budget re-proving a permanent misconfiguration. The shared suite has a row
 per name.
 
-**4. Classify a native rejection with the shared table, not by hand** (`TRANSPORT-20`, `RETRY-2`).
-There are two kinds, and they are not the same kind of thing. An *exchange* that failed — connection
-refused, DNS, TLS, peer reset, read timeout — is the retryable `TransportFailureError`, which
-`TRANSPORT-20` makes a MUST. A *request* the client refused before dispatching — an unsupported
-scheme, a forbidden method, an argument its own validation rejects — can never succeed on a retry,
-and `retry/classify.ts` is an allow-list over `IoError`, so reporting it as anything outside that
-tree makes it non-retryable for free. Both shipped transports report it as a bare `TypeError` with
-the native error as `cause`, matching the `TypeError` they already raise for a misconfiguration
-caught at construction.
+**4. Reject non-HTTP(S) schemes before dispatch, and classify native rejections with the shared
+table** (`TRANSPORT-20`, `RETRY-2`). First call `assertHttpScheme(request.url)` from
+`@dexpace/transport-shared` before touching headers, bodies, or the native client: only `http:` and
+`https:` may be dispatched, and anything else (`data:`, `file:`, `blob:`, `ftp:`, `javascript:`,
+`ws:`, `wss:`, `about:`) fails once with a non-retryable `UrlConstructionError` naming only the
+scheme (`XCUT-19`). Leaving scheme checks to the native client lets `fetch` serve `data:` (and
+`file:` on Bun) with 200, lets `undici` route `blob:https://…` over HTTPS to the embedded origin,
+and turns `file:`/`blob:` rejections on Node into retryable `TransportFailureError`.
 
-Telling the two apart is runtime-specific enough that you should not: call
-`toDispatchFailure(error, fallbackMessage)` from `@dexpace/transport-shared`. Node's global `fetch`
-reports an unsupported scheme as `TypeError: fetch failed` with an `unknown scheme` *cause* — the
-same top-level shape as a DNS failure — while Bun 1.3.14 reports it as
-`TypeError [ERR_INVALID_ARG_VALUE]` with no cause, and undici's dispatcher as
-`UND_ERR_INVALID_ARG`. The two shipped transports disagreed about `ftp://` until audit #67 / #82 for
-exactly that reason. The default is retryable, so a shape the table does not recognize keeps
-`TRANSPORT-20`'s MUST.
+For failures raised during dispatch, there are two kinds, and they are not the same kind of thing.
+An *exchange* that failed — connection refused, DNS, TLS, peer reset, read timeout — is the
+retryable `TransportFailureError`, which `TRANSPORT-20` makes a MUST. A *request* the client refused
+before dispatching — a forbidden method, an argument its own validation rejects — can never succeed
+on a retry, and `retry/classify.ts` is an allow-list over `IoError`, so reporting it as anything
+outside that tree makes it non-retryable for free. Both shipped transports report those post-dispatch
+argument rejections as a bare `TypeError` with the native error as `cause`, matching the `TypeError`
+they already raise for a misconfiguration caught at construction. Call
+`toDispatchFailure(error, fallbackMessage)` from `@dexpace/transport-shared` rather than hand-coding
+the split; the default stays retryable, so a shape the table does not recognize keeps `TRANSPORT-20`'s
+MUST.
 
 **5. Map aborts to exactly two errors** (`TRANSPORT-3`/`TRANSPORT-4`/`TRANSPORT-8`). A timeout is the
 retryable `TransportFailureError`; a caller abort is the terminal `CancellationError`. A raw
@@ -216,7 +218,7 @@ what a correct implementation of rules 2, 3, 4, 5, 6, 8, 9 and 12 looks like:
 | `header-mapping.ts` | Rules 2 and 3: the outbound drop-and-degrade pass, and the lenient inbound copy |
 | `drop-log.ts` | Bounded, case-insensitive, drain-to-cap dedup of already-logged drop names |
 | `default-timeout.ts` | Rule 12: the range check a transport-wide default timeout has to pass |
-| `dispatch-classification.ts` | Rule 4: the one table deciding permanent-versus-retryable for a native rejection |
+| `dispatch-classification.ts` | Rule 4: the pre-dispatch `http:`/`https:` scheme guard (`assertHttpScheme`), and the one table deciding permanent-versus-retryable for a native rejection |
 | `body-less.ts` | Rule 8: which method/status pairs can carry no response body at all |
 | `abort-mapping.ts` | Rule 5's single mapping from an aborted signal to `TransportFailureError` or `CancellationError` |
 | `body-pump.ts` | Turning a `Body` into a request stream the transport owns, plus idempotent teardown for an abandoned producer |

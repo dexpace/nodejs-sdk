@@ -31,7 +31,18 @@ import {mkdtemp, rm, truncate, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {Headers, isIoError, Request, RequestOptions} from '@dexpace/core';
+import {
+  DexpaceError,
+  Headers,
+  IoError,
+  isIoError,
+  PipelineBuilder,
+  Request,
+  RequestOptions,
+  retryAttempts,
+  retryStep,
+  UrlConstructionError,
+} from '@dexpace/core';
 import {fileBody} from '@dexpace/body-file';
 import {fetchTransport} from '@dexpace/transport-fetch';
 import {undiciTransport} from '@dexpace/transport-undici';
@@ -348,30 +359,104 @@ describe('the transport adapters on the Node runtime', () => {
         }
       });
 
-      it('classifies an unsupported URL scheme as permanent, not retryable (TRANSPORT-20, RETRY-2)', async () => {
-        // Runtime-divergent in the strongest sense: the two runtimes do not merely word this
-        // differently, they use different error shapes. Node's undici-backed `fetch` rejects
-        // `ftp://` with `TypeError: fetch failed` carrying `Error: unknown scheme` as its cause --
-        // byte-identical, at the top level, to a DNS or connect failure -- while Bun 1.3.14 rejects
-        // with `TypeError [ERR_INVALID_ARG_VALUE]: protocol must be http:, https: or s3:` and no
-        // cause at all. The Bun conformance row therefore proves nothing about this runtime, which
-        // is the runtime the SDK ships to. undici's dispatcher agrees with itself on both
-        // (`UND_ERR_INVALID_ARG`) and is here for the pairing (audit #67 / #82).
+      it('rejects non-HTTP(S) URL schemes with a typed, non-retryable UrlConstructionError (TRANSPORT-20, RETRY-2, #147)', async () => {
+        // Runtime-divergent before #147: on Node, `fetch()` resolved `data:` with status 200 and
+        // rejected `file:`/`blob:` as retryable `TransportFailureError`, while `undiciTransport`
+        // dispatched `blob:https://…` over HTTPS to the embedded origin and threw `TypeError` for
+        // `data:`/`file:`/`ftp:`. Both transports now enforce `http:`/`https:` before dispatch in
+        // `@dexpace/transport-shared` and fail identically without leaking URL bodies (XCUT-19).
+        const rejectedUrls = [
+          'data:text/plain,super-secret-payload',
+          'file:///etc/hosts',
+          'blob:https://example.com/1234',
+          'ftp://alice:hunter2@example.com/anything?token=xyz',
+          'javascript:alert(1)',
+          'ws://example.com/socket',
+          'wss://example.com/socket',
+          'about:blank',
+        ];
+        const transport = makeTransport();
+        try {
+          for (const raw of rejectedUrls) {
+            const {protocol} = new URL(raw);
+            await assert.rejects(
+              transport.send(Request.newBuilder().url(raw).build()),
+              error => {
+                assert.ok(
+                  error instanceof UrlConstructionError,
+                  `expected UrlConstructionError for ${raw}, got ${error?.constructor?.name}`,
+                );
+                assert.ok(error instanceof DexpaceError);
+                assert.equal(error instanceof IoError, false);
+                assert.equal(isIoError(error), false);
+                assert.ok(
+                  error.message.includes(protocol),
+                  `expected ${protocol} in ${error.message}`,
+                );
+                for (const secret of [
+                  'super-secret-payload',
+                  'alice',
+                  'hunter2',
+                  '/etc/hosts',
+                  'token=xyz',
+                ]) {
+                  assert.equal(error.message.includes(secret), false);
+                }
+                return true;
+              },
+            );
+          }
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it('never retries rejected non-HTTP(S) schemes through retryStep (RETRY-2, #147)', async () => {
+        const transport = makeTransport();
+        try {
+          for (const raw of [
+            'data:text/plain,hi',
+            'file:///etc/hosts',
+            'blob:https://example.com/1234',
+            'ftp://example.com/x',
+          ]) {
+            let attempts = 0;
+            const runtime = new PipelineBuilder({
+              send: (req, opts, sig) => {
+                attempts += 1;
+                return transport.send(req, opts, sig);
+              },
+              close: () => Promise.resolve(),
+            })
+              .append(
+                retryStep({settings: {maxAttempts: 3, initialDelayMs: 1}}),
+              )
+              .build();
+            await assert.rejects(
+              runtime.send(Request.newBuilder().url(raw).build()),
+              error => {
+                assert.ok(error instanceof UrlConstructionError);
+                assert.deepEqual(retryAttempts(error), []);
+                return true;
+              },
+            );
+            assert.equal(attempts, 1, `expected 1 attempt for ${raw}`);
+          }
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it('allows https: past the scheme guard to dispatch (#147)', async () => {
         const transport = makeTransport();
         try {
           await assert.rejects(
             transport.send(
-              Request.newBuilder().url('ftp://example.com/anything').build(),
+              Request.newBuilder().url('https://127.0.0.1:1/').build(),
             ),
             error => {
-              // `classify.ts` is an allow-list over `IoError`, so the class IS the retry verdict:
-              // a `TransportFailureError` here would spend the caller's whole budget re-proving a
-              // URL no retry can fix.
-              assert.ok(
-                error instanceof TypeError,
-                `expected a TypeError, got ${error?.constructor?.name}`,
-              );
-              assert.equal(isIoError(error), false);
+              assert.equal(error instanceof UrlConstructionError, false);
+              assert.equal(error.name, 'TransportFailureError');
               return true;
             },
           );

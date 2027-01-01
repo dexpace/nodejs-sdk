@@ -3,10 +3,18 @@
 // Exercises: TRANSPORT-20 (a failure that produced no response is the retryable transport failure),
 // RETRY-2 (the retryable set is an allow-list, so a permanent misconfiguration outside the IoError
 // tree is non-retryable for free), TRANSPORT-8 (an argument the native client can never accept is
-// told apart from an exchange that failed)
+// told apart from an exchange that failed), XCUT-19 (scheme rejections name only the scheme, never
+// URL payloads or credentials), #147 (only http: and https: schemes may be dispatched)
 import {describe, expect, test} from 'bun:test';
-import {isIoError, TransportFailureError} from '@dexpace/core';
 import {
+  DexpaceError,
+  IoError,
+  isIoError,
+  TransportFailureError,
+  UrlConstructionError,
+} from '@dexpace/core';
+import {
+  assertHttpScheme,
   isPermanentDispatchFailure,
   toDispatchFailure,
 } from './dispatch-classification.js';
@@ -15,6 +23,83 @@ import {
 function coded(message: string, code: string): Error {
   return Object.assign(new Error(message), {code});
 }
+
+function assertSchemeRejected(raw: string): Error {
+  const url = new URL(raw);
+  let thrown: unknown;
+  try {
+    assertHttpScheme(url);
+  } catch (error) {
+    thrown = error;
+  }
+  expect(thrown).toBeInstanceOf(UrlConstructionError);
+  expect(thrown).toBeInstanceOf(DexpaceError);
+  expect(thrown).not.toBeInstanceOf(IoError);
+  expect(isIoError(thrown)).toBe(false);
+  expect((thrown as Error).message).toContain(`'${url.protocol}'`);
+  return thrown as Error;
+}
+
+describe('assertHttpScheme (#147)', () => {
+  test('accepts http: and https: URLs regardless of input case', () => {
+    for (const raw of [
+      'http://example.com/path',
+      'https://example.com/path?a=1',
+      'HTTP://EXAMPLE.COM/upper',
+      'HTTPS://EXAMPLE.COM/upper',
+    ]) {
+      expect(() => {
+        assertHttpScheme(new URL(raw));
+      }).not.toThrow();
+    }
+    expect(() => {
+      assertHttpScheme({protocol: 'HTTPS:'} as URL);
+    }).not.toThrow();
+  });
+
+  test('rejects every non-HTTP(S) scheme with a non-retryable UrlConstructionError', () => {
+    for (const raw of [
+      'data:text/plain,hi',
+      'file:///etc/hosts',
+      'blob:https://example.com/1234',
+      'ftp://example.com/x',
+      'javascript:alert(1)',
+      'ws://example.com/socket',
+      'wss://example.com/socket',
+      'about:blank',
+      's3://bucket/object',
+    ]) {
+      assertSchemeRejected(raw);
+    }
+  });
+
+  test('names only the scheme and never leaks URL bodies, paths, or credentials (XCUT-19)', () => {
+    const cases: readonly (readonly [string, readonly string[]])[] = [
+      ['data:text/plain,super-secret-payload', ['super-secret-payload']],
+      [
+        'ftp://alice:hunter2@secret.internal/private?token=xyz#frag',
+        [
+          'alice',
+          'hunter2',
+          'secret.internal',
+          'private',
+          'token',
+          'xyz',
+          'frag',
+        ],
+      ],
+      ['file:///etc/shadow', ['/etc/shadow', 'shadow']],
+      [
+        'blob:https://secret.internal/550e8400-e29b-41d4-a716-446655440000',
+        ['secret.internal', '550e8400'],
+      ],
+    ];
+    for (const [raw, forbidden] of cases) {
+      const {message} = assertSchemeRejected(raw);
+      for (const secret of forbidden) expect(message).not.toContain(secret);
+    }
+  });
+});
 
 describe('isPermanentDispatchFailure', () => {
   test("undici's two argument-validation codes are permanent", () => {
