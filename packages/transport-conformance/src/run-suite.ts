@@ -27,13 +27,19 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test';
 import {
+  DexpaceError,
   getBuildInfo,
   getGlobalLogger,
   Headers,
+  IoError,
   isIoError,
+  PipelineBuilder,
   Request,
   RequestOptions,
+  retryAttempts,
+  retryStep,
   setGlobalLogger,
+  UrlConstructionError,
   type Body,
   type Logger,
   type Transport,
@@ -373,35 +379,137 @@ function registerProducerRows(ctx: SuiteContext): void {
 }
 
 /**
- * A scheme every runtime under test refuses and `@dexpace/core` accepts.
+ * Non-HTTP(S) URLs every WHATWG `URL` parser accepts and no HTTP transport may dispatch (#147).
  *
- * `Request` validates a URL by handing it to WHATWG `URL`, which parses `ftp:` perfectly well and
- * gives it a real origin — so an `ftp://` request reaches the native client, which refuses it.
- * `foo://` would be refused too, but its `origin` is the string `"null"`, which changes what undici
- * is even asked; `ftp:` keeps the two adapters answering the same question.
+ * Leaving scheme enforcement to the native client breaks transport and runtime parity: `fetch()`
+ * resolves `data:` with status 200 on Node and Bun and reads local `file://` paths on Bun 1.3.14;
+ * Node's `fetch()` rejects `file:`/`blob:` as retryable `TransportFailureError` (and Bun's does
+ * the same for `javascript:`/`about:`); and `undici`'s dispatcher turns `blob:https://…` into a
+ * live HTTPS request to the embedded origin while rejecting `data:`/`file:` with `ERR_INVALID_URL`.
  */
-const UNSUPPORTED_SCHEME_URL = 'ftp://example.com/anything';
+const UNSUPPORTED_SCHEME_URLS: readonly string[] = [
+  'data:text/plain,hi',
+  'file:///etc/hosts',
+  'blob:https://example.com/1234',
+  'ftp://example.com/anything',
+  'javascript:alert(1)',
+  'ws://example.com/socket',
+  'wss://example.com/socket',
+  'about:blank',
+];
+
+async function assertUnsupportedSchemeRejected(
+  transport: Transport,
+  raw: string,
+): Promise<Error> {
+  const request = Request.newBuilder().url(raw).build();
+  const pending = transport.send(request);
+  expect(pending).toBeInstanceOf(Promise);
+  const error = await rejection(pending);
+  expect(error).toBeInstanceOf(UrlConstructionError);
+  expect(error).toBeInstanceOf(DexpaceError);
+  expect(error).not.toBeInstanceOf(IoError);
+  expect(isIoError(error)).toBe(false);
+  expect((error as Error).message).toContain(new URL(raw).protocol);
+  return error as Error;
+}
 
 function registerPermanentFailureRows(ctx: SuiteContext): void {
-  describe('TRANSPORT-20, RETRY-2: a permanent misconfiguration is not a retryable failure', () => {
-    test('an unsupported URL scheme fails outside the IoError tree', async () => {
-      // The two adapters answered this oppositely until audit #67 / #82. undici's dispatcher
-      // rejects `ftp://` with `UND_ERR_INVALID_ARG`, which `transport-undici` already mapped to a
-      // TypeError; `fetch` rejects with a TypeError whose shape depends on the runtime -- Node's
-      // undici-backed one says `fetch failed` with an `unknown scheme` cause, Bun 1.3.14 says
-      // `protocol must be http:, https: or s3:` with `code: ERR_INVALID_ARG_VALUE` -- and
-      // `transport-fetch` classified all of it as the RETRYABLE TransportFailureError.
-      //
-      // `classify.ts` returns true for every IoError, so that verdict spends the caller's entire
-      // retry budget re-proving a URL no retry can fix. `isIoError(e) === false` is the assertion
-      // because it is exactly what the retry engine asks.
+  describe('TRANSPORT-20, RETRY-2, #147: non-HTTP(S) schemes fail once with a typed non-retryable error', () => {
+    for (const raw of UNSUPPORTED_SCHEME_URLS) {
+      const {protocol} = new URL(raw);
+      test(`rejects ${protocol} with UrlConstructionError outside the IoError tree`, async () => {
+        await withTransport(ctx.makeTransport, async transport => {
+          await assertUnsupportedSchemeRejected(transport, raw);
+        });
+      });
+    }
+
+    test('names only the scheme and never leaks URL bodies or credentials (XCUT-19)', async () => {
       await withTransport(ctx.makeTransport, async transport => {
+        const dataErr = await assertUnsupportedSchemeRejected(
+          transport,
+          'data:text/plain,super-secret-payload',
+        );
+        expect(dataErr.message).not.toContain('super-secret-payload');
+
+        const ftpErr = await assertUnsupportedSchemeRejected(
+          transport,
+          'ftp://alice:hunter2@secret.internal/private?token=xyz#frag',
+        );
+        for (const secret of [
+          'alice',
+          'hunter2',
+          'secret.internal',
+          'private',
+          'xyz',
+        ]) {
+          expect(ftpErr.message).not.toContain(secret);
+        }
+      });
+    });
+  });
+
+  registerSchemeGuardSideEffectRows(ctx);
+}
+
+function registerSchemeGuardSideEffectRows(ctx: SuiteContext): void {
+  describe('RETRY-2, #147: scheme rejection is non-retryable and avoids dispatch side effects', () => {
+    test('does not consume a request body when rejecting an unsupported scheme', async () => {
+      await withTransport(ctx.makeTransport, async transport => {
+        let writeCount = 0;
+        const body: Body = {
+          kind: 'stream',
+          mediaType: 'text/plain',
+          contentLength: -1,
+          replayable: false,
+          writeTo: () => {
+            writeCount += 1;
+            return Promise.resolve();
+          },
+        };
         const request = Request.newBuilder()
-          .url(UNSUPPORTED_SCHEME_URL)
+          .method('POST')
+          .url('data:text/plain,hi')
+          .body(body)
           .build();
         const error = await rejection(transport.send(request));
-        expect(isIoError(error)).toBe(false);
-        expect(error).toBeInstanceOf(TypeError);
+        expect(error).toBeInstanceOf(UrlConstructionError);
+        expect(writeCount).toBe(0);
+      });
+    });
+
+    test('retryStep makes 1 attempt and 0 retries for data:, file:, blob: and ftp:', async () => {
+      await withTransport(ctx.makeTransport, async transport => {
+        for (const raw of UNSUPPORTED_SCHEME_URLS.slice(0, 4)) {
+          let attempts = 0;
+          const runtime = new PipelineBuilder({
+            send: (req, opts, sig) => {
+              attempts += 1;
+              return transport.send(req, opts, sig);
+            },
+            close: () => Promise.resolve(),
+          })
+            .append(retryStep({settings: {maxAttempts: 3, initialDelayMs: 1}}))
+            .build();
+          const error = await rejection(
+            runtime.send(Request.newBuilder().url(raw).build()),
+          );
+          expect(error).toBeInstanceOf(UrlConstructionError);
+          expect(attempts).toBe(1);
+          expect(retryAttempts(error)).toEqual([]);
+        }
+      });
+    });
+
+    test('https: still passes the scheme guard and reaches dispatch', async () => {
+      await withTransport(ctx.makeTransport, async transport => {
+        const request = Request.newBuilder()
+          .url('https://127.0.0.1:1/')
+          .build();
+        const error = await rejection(transport.send(request));
+        expect(error).not.toBeInstanceOf(UrlConstructionError);
+        expect(error).toMatchObject({name: 'TransportFailureError'});
       });
     });
   });

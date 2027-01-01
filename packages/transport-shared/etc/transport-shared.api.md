@@ -14,6 +14,11 @@ import type { Method } from '@dexpace/core';
 // @internal
 export function abortToSdkError(signal: AbortSignal, cause: unknown): DexpaceError;
 
+// Warning: (ae-internal-missing-underscore) The name "assertHttpScheme" should be prefixed with an underscore because the declaration is marked as @internal
+//
+// @internal
+export function assertHttpScheme(url: URL): void;
+
 // Warning: (ae-internal-missing-underscore) The name "BodyPump" should be prefixed with an underscore because the declaration is marked as @internal
 //
 // @internal

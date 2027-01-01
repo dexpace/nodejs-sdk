@@ -19,13 +19,19 @@ import {join} from 'node:path';
 import {afterAll, beforeAll, describe, expect, test} from 'bun:test';
 import {
   createProxyOptions,
+  DexpaceError,
   getGlobalLogger,
   Headers,
+  IoError,
+  isIoError,
+  PipelineBuilder,
   Request,
   RequestOptions,
-  IoError,
+  retryAttempts,
+  retryStep,
   setGlobalLogger,
   TransportFailureError,
+  UrlConstructionError,
   type Body,
   type FileBodyDescriptor,
   type Logger,
@@ -889,5 +895,130 @@ describe('undiciTransport cancellation (TRANSPORT-8)', () => {
       name: 'TransportFailureError',
     });
     await transport.close();
+  });
+});
+
+const REJECTED_SCHEME_URLS: readonly string[] = [
+  'data:text/plain,hi',
+  'file:///etc/hosts',
+  'blob:https://example.com/1234',
+  'ftp://example.com/x',
+  'javascript:alert(1)',
+  'ws://example.com/socket',
+  'wss://example.com/socket',
+  'about:blank',
+];
+
+describe('undiciTransport URL scheme guard (#147)', () => {
+  test('rejects every non-HTTP(S) scheme before calling the dispatcher', async () => {
+    const dispatched: Dispatcher.RequestOptions[] = [];
+    const transport = undiciTransport({
+      dispatcher: recordingDispatcher(dispatched),
+    });
+    for (const raw of REJECTED_SCHEME_URLS) {
+      const request = Request.newBuilder().url(raw).build();
+      const error = await rejection(transport.send(request));
+      expect(error).toBeInstanceOf(UrlConstructionError);
+      expect(error).toBeInstanceOf(DexpaceError);
+      expect(error).not.toBeInstanceOf(IoError);
+      expect(isIoError(error)).toBe(false);
+      expect((error as Error).message).toContain(new URL(raw).protocol);
+    }
+    // Crucially includes `blob:https://example.com/1234`, whose `URL.origin` is
+    // `https://example.com` and which undici otherwise dispatches as a live HTTPS request.
+    expect(dispatched.length).toBe(0);
+    await transport.close();
+  });
+
+  test('does not read headers or consume a request body when the scheme is rejected', async () => {
+    let mediaTypeAccessed = false;
+    let writeCount = 0;
+    const dispatched: Dispatcher.RequestOptions[] = [];
+    const transport = undiciTransport({
+      dispatcher: recordingDispatcher(dispatched),
+    });
+    const request = Request.newBuilder()
+      .method('POST')
+      .url('file:///etc/hosts')
+      .body({
+        kind: 'stream',
+        get mediaType(): string | undefined {
+          mediaTypeAccessed = true;
+          return 'text/plain';
+        },
+        contentLength: -1,
+        replayable: false,
+        writeTo: () => {
+          writeCount += 1;
+          return Promise.resolve();
+        },
+      })
+      .build();
+
+    const error = await rejection(transport.send(request));
+    expect(error).toBeInstanceOf(UrlConstructionError);
+    expect(mediaTypeAccessed).toBe(false);
+    expect(writeCount).toBe(0);
+    expect(dispatched.length).toBe(0);
+    await transport.close();
+  });
+});
+
+describe('undiciTransport URL scheme guard ordering and retryability (#147)', () => {
+  test('an already-aborted signal still fails with CancellationError ahead of scheme check', async () => {
+    const dispatched: Dispatcher.RequestOptions[] = [];
+    const transport = undiciTransport({
+      dispatcher: recordingDispatcher(dispatched),
+    });
+    const controller = new AbortController();
+    controller.abort();
+    const request = Request.newBuilder().url('data:text/plain,hi').build();
+    expect(
+      await rejection(transport.send(request, undefined, controller.signal)),
+    ).toMatchObject({name: 'CancellationError'});
+    expect(dispatched.length).toBe(0);
+    await transport.close();
+  });
+
+  test('dispatches both http: and https: URLs normally', async () => {
+    const dispatched: Dispatcher.RequestOptions[] = [];
+    const transport = undiciTransport({
+      dispatcher: recordingDispatcher(dispatched),
+    });
+    for (const raw of ['http://example.com/a', 'https://example.com/b']) {
+      const response = await transport.send(
+        Request.newBuilder().url(raw).build(),
+      );
+      await response.close();
+    }
+    expect(dispatched.length).toBe(2);
+    await transport.close();
+  });
+
+  test('retryStep sends 0 retries when a non-HTTP(S) scheme is rejected (RETRY-2)', async () => {
+    const dispatched: Dispatcher.RequestOptions[] = [];
+    const inner = undiciTransport({
+      dispatcher: recordingDispatcher(dispatched),
+    });
+    for (const raw of REJECTED_SCHEME_URLS.slice(0, 4)) {
+      let attempts = 0;
+      const runtime = new PipelineBuilder({
+        send: (req, opts, sig) => {
+          attempts += 1;
+          return inner.send(req, opts, sig);
+        },
+        close: () => inner.close(),
+      })
+        .append(retryStep({settings: {maxAttempts: 3, initialDelayMs: 1}}))
+        .build();
+      const error = await rejection(
+        runtime.send(Request.newBuilder().url(raw).build()),
+      );
+      expect(error).toBeInstanceOf(UrlConstructionError);
+      expect(attempts).toBe(1);
+      expect(retryAttempts(error)).toEqual([]);
+    }
+    expect(dispatched.length).toBe(0);
+    await inner.close();
   });
 });

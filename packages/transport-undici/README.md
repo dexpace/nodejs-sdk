@@ -110,12 +110,16 @@ silently misbehaving (`TRANSPORT-30`):
   (`TRANSPORT-12`), never a failed send.
 - Destroying the dispatcher mid-flight surfaces as the terminal `CancellationError`, while a timeout
   on the same path stays the retryable `TransportFailureError` (`TRANSPORT-8`).
-- An argument undici refuses outright — a non-`http(s)` origin such as `ftp://`, `CONNECT` as a
-  method, a per-request `Proxy-Authorization` on a bring-your-own `ProxyAgent` — is a bare
-  `TypeError` outside the `IoError` tree, so `retry/classify.ts`'s allow-list makes it non-retryable
-  (`RETRY-2`). A failed *exchange* stays the retryable `TransportFailureError` (`TRANSPORT-20`). The
-  table that tells them apart moved to `@dexpace/transport-shared` on 2026-09-05 so
-  `@dexpace/transport-fetch` answers identically (audit #67 / #82).
+- Only `http:` and `https:` URLs are dispatched: any other scheme (`data:`, `file:`, `blob:`,
+  `ftp:`, `javascript:`, `ws:`, `wss:`, `about:`, …) fails before header mapping, body preparation,
+  or undici dispatch, rejecting with a typed, non-retryable `UrlConstructionError` that names only
+  the scheme (`XCUT-19`, `RETRY-2`, `#147`).
+- Other arguments undici refuses outright — `CONNECT` as a method, a per-request
+  `Proxy-Authorization` on a bring-your-own `ProxyAgent` — surface as a bare `TypeError` outside the
+  `IoError` tree, so `retry/classify.ts`'s allow-list makes them non-retryable (`RETRY-2`). A failed
+  *exchange* stays the retryable `TransportFailureError` (`TRANSPORT-20`). Both the scheme guard and
+  the classification table live in `@dexpace/transport-shared`, shared with
+  `@dexpace/transport-fetch` (audit #67 / #82, #147).
 - A 204, a 304 and every HEAD response carry `body === null`. undici's dispatcher always hands back a
   `BodyReadable`, so this transport `dump()`s the one it declines to expose — returning the
   connection to the pool — rather than wrapping an empty stream the caller would have to read to

@@ -13,6 +13,7 @@ import {
 } from '@dexpace/core';
 import {
   abortToSdkError,
+  assertHttpScheme,
   createDropLogger,
   degradeInboundHeaders,
   forkSignal,
@@ -250,6 +251,8 @@ class FetchTransport implements Transport {
       options?.timeoutMs ?? this.#defaultTimeoutMs,
     );
     if (composed?.aborted) throw abortToSdkError(composed, composed.reason);
+    // Reject non-HTTP(S) schemes before touching headers, bodies, or `fetch` (#147).
+    assertHttpScheme(request.url);
 
     // Dispatched with a fork the caller cannot reach: cancellation stays live for the whole in-flight
     // window and goes inert the moment the response is handed over (SEAM-16).

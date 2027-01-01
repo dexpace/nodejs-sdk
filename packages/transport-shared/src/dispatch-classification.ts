@@ -1,6 +1,52 @@
 // SPDX-License-Identifier: MIT
 // packages/transport-shared/src/dispatch-classification.ts
-import {DexpaceError, TransportFailureError} from '@dexpace/core';
+import {
+  DexpaceError,
+  TransportFailureError,
+  UrlConstructionError,
+} from '@dexpace/core';
+
+/**
+ * The only URL schemes a transport in this SDK is permitted to dispatch.
+ *
+ * Checked before header mapping, body preparation, or native dispatch so non-HTTP schemes
+ * (`data:`, `file:`, `blob:`, `ftp:`, `javascript:`, `ws:`, `wss:`, `about:`, `s3:`, …) can
+ * never be served locally, routed over an embedded origin, or retried as transient network
+ * failures across runtimes and adapters (#147).
+ */
+const SUPPORTED_HTTP_SCHEMES: ReadonlySet<string> = new Set([
+  'http:',
+  'https:',
+]);
+
+/**
+ * Rejects any URL whose scheme is not `http:` or `https:` before dispatch (#147).
+ *
+ * WHATWG `URL` parses `data:`, `file:`, `blob:`, `ftp:`, `javascript:`, `ws:`, `wss:` and
+ * `about:` cleanly, so a `Request` carrying one reaches `Transport.send()`. Leaving scheme
+ * enforcement to the native client breaks transport and runtime parity: `fetch()` resolves
+ * `data:` with status 200 on Node and Bun and reads local `file://` paths on Bun 1.3.14; Node's
+ * `fetch()` rejects `file:`/`blob:` as retryable `TransportFailureError` (and Bun's does the same
+ * for `javascript:`/`about:`); and `undici`'s dispatcher turns `blob:https://…` into a live HTTPS
+ * request to the embedded origin while rejecting `data:`/`file:` with `ERR_INVALID_URL`.
+ *
+ * Throws `UrlConstructionError` — a typed `DexpaceError` outside the `IoError` tree, so
+ * `retry/classify.ts`'s allow-list treats it as non-retryable (RETRY-2). The message names ONLY
+ * the scheme (`url.protocol`), never the authority, path, query, fragment, or `data:` payload, so
+ * secrets in the URL cannot leak into error messages or logs (XCUT-19).
+ *
+ * @param url - the target URL of the request about to be dispatched.
+ * @throws `UrlConstructionError` when `url.protocol` is neither `'http:'` nor `'https:'`.
+ *
+ * @internal
+ */
+export function assertHttpScheme(url: URL): void {
+  const scheme = url.protocol.toLowerCase();
+  if (SUPPORTED_HTTP_SCHEMES.has(scheme)) return;
+  throw new UrlConstructionError(
+    `unsupported URL scheme '${scheme}' — only 'http:' and 'https:' are supported`,
+  );
+}
 
 /**
  * Error codes a native client uses for "these arguments can never work", as opposed to "this

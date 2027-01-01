@@ -20,6 +20,7 @@ import {
 } from '@dexpace/core';
 import {
   abortToSdkError,
+  assertHttpScheme,
   createDropLogger,
   degradeInboundHeaders,
   forkSignal,
@@ -508,6 +509,8 @@ class UndiciTransport implements Transport {
       options?.timeoutMs ?? this.#defaultTimeoutMs,
     );
     if (composed?.aborted) throw abortToSdkError(composed, composed.reason);
+    // Reject non-HTTP(S) schemes before touching headers, bodies, or undici (#147).
+    assertHttpScheme(request.url);
 
     // Headers BEFORE the body, deliberately -- the fetch twin evaluates them in this order too.
     // `prepareBody` starts a streaming producer eagerly, while `toUndiciHeaders` reads

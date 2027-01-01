@@ -14,11 +14,17 @@
 import {describe, expect, test} from 'bun:test';
 import {
   byteArrayBody,
+  DexpaceError,
   Headers,
+  IoError,
   isIoError,
+  PipelineBuilder,
   Request,
+  retryAttempts,
+  retryStep,
   streamBody,
   TransportFailureError,
+  UrlConstructionError,
   type Body,
 } from '@dexpace/core';
 import {fetchTransport} from './fetch-transport.js';
@@ -427,5 +433,113 @@ describe('fetchTransport producer-failure race (TRANSPORT-9, SEAM-30)', () => {
     const response = await transport.send(request);
     expect(await response.text()).toBe('ok');
     expect(dispatched?.aborted).toBe(false);
+  });
+});
+
+const REJECTED_SCHEME_URLS: readonly string[] = [
+  'data:text/plain,hi',
+  'file:///etc/hosts',
+  'blob:https://example.com/1234',
+  'ftp://example.com/x',
+  'javascript:alert(1)',
+  'ws://example.com/socket',
+  'wss://example.com/socket',
+  'about:blank',
+];
+
+describe('fetchTransport URL scheme guard (#147)', () => {
+  test('rejects every non-HTTP(S) scheme before calling fetch', async () => {
+    const recorder = recordingFetch();
+    const transport = fetchTransport({fetch: recorder.fetch});
+    for (const raw of REJECTED_SCHEME_URLS) {
+      const request = Request.newBuilder().url(raw).build();
+      const error = await rejection(transport.send(request));
+      expect(error).toBeInstanceOf(UrlConstructionError);
+      expect(error).toBeInstanceOf(DexpaceError);
+      expect(error).not.toBeInstanceOf(IoError);
+      expect(isIoError(error)).toBe(false);
+      expect((error as Error).message).toContain(new URL(raw).protocol);
+    }
+    expect(recorder.calls.length).toBe(0);
+  });
+
+  test('does not read headers or consume a request body when the scheme is rejected', async () => {
+    let mediaTypeAccessed = false;
+    let writeCount = 0;
+    const recorder = recordingFetch();
+    const transport = fetchTransport({fetch: recorder.fetch});
+    const request = Request.newBuilder()
+      .method('POST')
+      .url('data:text/plain,hi')
+      .body({
+        kind: 'stream',
+        get mediaType(): string | undefined {
+          mediaTypeAccessed = true;
+          return 'text/plain';
+        },
+        contentLength: -1,
+        replayable: false,
+        writeTo: () => {
+          writeCount += 1;
+          return Promise.resolve();
+        },
+      })
+      .build();
+
+    const error = await rejection(transport.send(request));
+    expect(error).toBeInstanceOf(UrlConstructionError);
+    expect(mediaTypeAccessed).toBe(false);
+    expect(writeCount).toBe(0);
+    expect(recorder.calls.length).toBe(0);
+  });
+});
+
+describe('fetchTransport URL scheme guard ordering and retryability (#147)', () => {
+  test('an already-aborted signal still fails with CancellationError ahead of scheme check', async () => {
+    const recorder = recordingFetch();
+    const transport = fetchTransport({fetch: recorder.fetch});
+    const controller = new AbortController();
+    controller.abort();
+    const request = Request.newBuilder().url('data:text/plain,hi').build();
+    expect(
+      await rejection(transport.send(request, undefined, controller.signal)),
+    ).toMatchObject({name: 'CancellationError'});
+    expect(recorder.calls.length).toBe(0);
+  });
+
+  test('dispatches both http: and https: URLs normally', async () => {
+    const recorder = recordingFetch();
+    const transport = fetchTransport({fetch: recorder.fetch});
+    for (const raw of ['http://example.com/a', 'https://example.com/b']) {
+      const response = await transport.send(
+        Request.newBuilder().url(raw).build(),
+      );
+      await response.close();
+    }
+    expect(recorder.calls.length).toBe(2);
+  });
+
+  test('retryStep sends 0 retries when a non-HTTP(S) scheme is rejected (RETRY-2)', async () => {
+    const recorder = recordingFetch();
+    const inner = fetchTransport({fetch: recorder.fetch});
+    for (const raw of REJECTED_SCHEME_URLS.slice(0, 4)) {
+      let attempts = 0;
+      const runtime = new PipelineBuilder({
+        send: (req, opts, sig) => {
+          attempts += 1;
+          return inner.send(req, opts, sig);
+        },
+        close: () => inner.close(),
+      })
+        .append(retryStep({settings: {maxAttempts: 3, initialDelayMs: 1}}))
+        .build();
+      const error = await rejection(
+        runtime.send(Request.newBuilder().url(raw).build()),
+      );
+      expect(error).toBeInstanceOf(UrlConstructionError);
+      expect(attempts).toBe(1);
+      expect(retryAttempts(error)).toEqual([]);
+    }
+    expect(recorder.calls.length).toBe(0);
   });
 });
